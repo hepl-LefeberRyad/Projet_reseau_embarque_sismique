@@ -1,1 +1,9 @@
-Debug/nRelease/n*.on*.dn*.elfn*.mapn*.sun*.cyclon
+Debug/
+Release/
+*.o
+*.d
+*.elf
+*.map
+*.su
+*.cyclo
+*~
