@@ -48,6 +48,14 @@
 #define NODE_ID "nucleo-13"
 #define PORT    12345
 
+/* ---- Joao: local part (master task + acquisition) ---- */
+#define NB_CHANNELS   3                          // IN5 (X), IN3 (Y), IN6 (Z)
+#define NB_SAMPLES    10                         // samples per axis
+#define BUFFER_SIZE   (NB_CHANNELS * NB_SAMPLES) // 30 DMA transfers per buffer
+
+#define SIG_ADC       0x01                       // signal: DMA buffer full (ISR -> AcqTask)
+#define STOP_TIMEOUT  2000                       // max wait (ms) for tasks to stop cleanly
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -56,8 +64,12 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+ADC_HandleTypeDef hadc1;
+DMA_HandleTypeDef hdma_adc1;
 
 RTC_HandleTypeDef hrtc;
+
+TIM_HandleTypeDef htim2;
 
 UART_HandleTypeDef huart3;
 
@@ -67,6 +79,8 @@ osThreadId defaultTaskHandle;
 osThreadId logMessageTaskHandle;
 osThreadId heartBeatTaskHandle;
 osThreadId broadcastTaskHandle;
+osThreadId masterTaskHandle;
+osThreadId acqTaskHandle;
 osMessageQId messageQueueHandle;
 osMutexId noeudsMutexHandle;
 /* USER CODE BEGIN PV */
@@ -78,21 +92,38 @@ typedef struct {
 extern struct netif gnetif;                     /* défini dans lwip.c */
 static struct udp_pcb *ntp_pcb;
 static bool is_synced = false;
+
+/* ---- Joao: local part (master task + acquisition) ---- */
+uint16_t adc_buffer[BUFFER_SIZE];      // DMA buffer, interleaved: X0 Y0 Z0 X1 Y1 Z1 ...
+volatile uint16_t avg_x = 0;           // mean of the 10 X samples (IN5 / PA5)
+volatile uint16_t avg_y = 0;           // mean of the 10 Y samples (IN3 / PA3)
+volatile uint16_t avg_z = 0;           // mean of the 10 Z samples (IN6 / PA6)
+
+osSemaphoreId btnSemHandle;            // binary semaphore: button ISR -> master task
+
+// Start / stop handshake between the master and the acquisition task
+volatile uint8_t g_run = 0;            // 1 = acquisition running, 0 = acquisition stopped
+volatile uint8_t g_parked_acq = 0;     // 1 = AcqTask is stopped at a safe point
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
 static void MX_USART3_UART_Init(void);
 static void MX_USB_OTG_FS_PCD_Init(void);
 static void MX_RTC_Init(void);
+static void MX_ADC1_Init(void);
+static void MX_TIM2_Init(void);
 void StartdefaultTask(void const * argument);
 void loMessageTaskStart(void const * argument);
 void StartheartBeatTask(void const * argument);
 void StartBroadcastTask(void const * argument);
+void MasterTask(void const * argument);
+void AcqTask(void const * argument);
 
 /* USER CODE BEGIN PFP */
-
+static void park_if_stopped(volatile uint8_t *parked);  // Joao: safe stop point for AcqTask
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -194,6 +225,40 @@ static void lire_timestamp(char *buf, int taille)
     snprintf(buf, taille, "%04d-%02d-%02dT%02d:%02d:%02dZ",
              2000 + d.Year, d.Month, d.Date, t.Hours, t.Minutes, t.Seconds);
 }
+
+/* ---- Joao: local part (master task + acquisition) ---- */
+
+// DMA has filled the 30-element buffer (every 100 ms): wake up the acquisition task
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
+{
+  if (hadc->Instance == ADC1 && acqTaskHandle != NULL)
+  {
+    osSignalSet(acqTaskHandle, SIG_ADC);         // ISR-safe: short ISR, work done in the task
+  }
+}
+
+// USER button (PC13, EXTI15_10): wake up the master task
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+  if (GPIO_Pin == USER_Btn_Pin && btnSemHandle != NULL)
+  {
+    osSemaphoreRelease(btnSemHandle);            // ISR-safe release of the binary semaphore
+  }
+}
+
+// Called by the acquisition task at a safe point of its loop: waits here while stopped
+static void park_if_stopped(volatile uint8_t *parked)
+{
+  if (!g_run)
+  {
+    *parked = 1;                                     // tell the master: stopped cleanly
+    while (!g_run)
+    {
+      osDelay(20);                                   // sleep until the master restarts us
+    }
+    *parked = 0;                                     // running again
+  }
+}
 /* USER CODE END 0 */
 
 /**
@@ -225,11 +290,23 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_USART3_UART_Init();
   MX_USB_OTG_FS_PCD_Init();
   MX_RTC_Init();
+  MX_ADC1_Init();
+  MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
+  // Joao: force DMA continuous requests + end-of-sequence flag
+  // (needed for circular DMA; CubeMX currently generates DISABLE / SINGLE_CONV)
+  hadc1.Init.DMAContinuousRequests = ENABLE;           // keep DMA requests after the first buffer
+  hadc1.Init.EOCSelection = ADC_EOC_SEQ_CONV;          // EOC at end of the 3-channel sequence
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)                  // re-apply ADC config (channels are kept)
+  {
+    Error_Handler();
+  }
 
+  // ADC + DMA and TIM2 are NOT started here: the master task starts/stops them
   /* USER CODE END 2 */
 
   /* Create the mutex(es) */
@@ -243,6 +320,8 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_SEMAPHORES */
   /* add semaphores, ... */
+  osSemaphoreDef(btnSem);                                    // Joao: binary semaphore for the button
+  btnSemHandle = osSemaphoreCreate(osSemaphore(btnSem), 1);  // created available (taken once in MasterTask)
   /* USER CODE END RTOS_SEMAPHORES */
 
   /* USER CODE BEGIN RTOS_TIMERS */
@@ -275,8 +354,19 @@ int main(void)
   osThreadDef(broadcastTask, StartBroadcastTask, osPriorityLow, 0, 512);
   broadcastTaskHandle = osThreadCreate(osThread(broadcastTask), NULL);
 
+  /* definition and creation of masterTask */
+  osThreadDef(masterTask, MasterTask, osPriorityIdle, 0, 256);
+  masterTaskHandle = osThreadCreate(osThread(masterTask), NULL);
+
+  /* definition and creation of acqTask */
+  osThreadDef(acqTask, AcqTask, osPriorityNormal, 0, 256);
+  acqTaskHandle = osThreadCreate(osThread(acqTask), NULL);
+
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
+  // Joao: system starts stopped, the USER button (master task) starts it
+  osThreadSuspend(heartBeatTaskHandle);                      // heartbeat paused until START
+  osThreadSuspend(broadcastTaskHandle);                      // broadcast paused until START
   /* USER CODE END RTOS_THREADS */
 
   /* Start scheduler */
@@ -354,6 +444,76 @@ void SystemClock_Config(void)
 }
 
 /**
+  * @brief ADC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_ADC1_Init(void)
+{
+
+  /* USER CODE BEGIN ADC1_Init 0 */
+
+  /* USER CODE END ADC1_Init 0 */
+
+  ADC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN ADC1_Init 1 */
+
+  /* USER CODE END ADC1_Init 1 */
+
+  /** Configure the global features of the ADC (Clock, Resolution, Data Alignment and number of conversion)
+  */
+  hadc1.Instance = ADC1;
+  hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
+  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+  hadc1.Init.ScanConvMode = ADC_SCAN_ENABLE;
+  hadc1.Init.ContinuousConvMode = DISABLE;
+  hadc1.Init.DiscontinuousConvMode = DISABLE;
+  hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_RISING;
+  hadc1.Init.ExternalTrigConv = ADC_EXTERNALTRIGCONV_T2_TRGO;
+  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc1.Init.NbrOfConversion = 3;
+  hadc1.Init.DMAContinuousRequests = DISABLE;
+  hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
+  */
+  sConfig.Channel = ADC_CHANNEL_5;
+  sConfig.Rank = ADC_REGULAR_RANK_1;
+  sConfig.SamplingTime = ADC_SAMPLETIME_480CYCLES;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
+  */
+  sConfig.Channel = ADC_CHANNEL_0;
+  sConfig.Rank = ADC_REGULAR_RANK_2;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
+  */
+  sConfig.Channel = ADC_CHANNEL_6;
+  sConfig.Rank = ADC_REGULAR_RANK_3;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN ADC1_Init 2 */
+
+  /* USER CODE END ADC1_Init 2 */
+
+}
+
+/**
   * @brief RTC Initialization Function
   * @param None
   * @retval None
@@ -413,6 +573,51 @@ static void MX_RTC_Init(void)
   /* USER CODE BEGIN RTC_Init 2 */
 
   /* USER CODE END RTC_Init 2 */
+
+}
+
+/**
+  * @brief TIM2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM2_Init(void)
+{
+
+  /* USER CODE BEGIN TIM2_Init 0 */
+
+  /* USER CODE END TIM2_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM2_Init 1 */
+
+  /* USER CODE END TIM2_Init 1 */
+  htim2.Instance = TIM2;
+  htim2.Init.Prescaler = 9599;
+  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim2.Init.Period = 99;
+  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_UPDATE;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM2_Init 2 */
+
+  /* USER CODE END TIM2_Init 2 */
 
 }
 
@@ -487,6 +692,22 @@ static void MX_USB_OTG_FS_PCD_Init(void)
 }
 
 /**
+  * Enable DMA controller clock
+  */
+static void MX_DMA_Init(void)
+{
+
+  /* DMA controller clock enable */
+  __HAL_RCC_DMA2_CLK_ENABLE();
+
+  /* DMA interrupt init */
+  /* DMA2_Stream0_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA2_Stream0_IRQn, 5, 0);
+  HAL_NVIC_EnableIRQ(DMA2_Stream0_IRQn);
+
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
@@ -537,6 +758,10 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(USB_OverCurrent_GPIO_Port, &GPIO_InitStruct);
+
+  /* EXTI interrupt init*/
+  HAL_NVIC_SetPriority(EXTI15_10_IRQn, 5, 0);
+  HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -678,6 +903,110 @@ void StartBroadcastTask(void const * argument)
     osDelay(30000);   /* toutes les 30 secondes */
   }
   /* USER CODE END StartBroadcastTask */
+}
+
+/* USER CODE BEGIN Header_MasterTask */
+/**
+* @brief Function implementing the masterTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_MasterTask */
+void MasterTask(void const * argument)
+{
+  /* USER CODE BEGIN MasterTask */
+  osSemaphoreWait(btnSemHandle, 0);                  // CMSIS V1 creates it "available": take it once
+
+  // Let Ryad's defaultTask finish MX_LWIP_Init(), then pause its NTP loop until START
+  while (netif_default == NULL)                      // set by MX_LWIP_Init() once gnetif is added
+  {
+    osDelay(10);
+  }
+  osDelay(100);                                      // let defaultTask reach its osDelay(1000) loop
+  osThreadSuspend(defaultTaskHandle);                // no NTP / DNS attempts while stopped
+
+  log_message("\r\n[MASTER] ready - press USER button to start\r\n");
+
+  for (;;)
+  {
+    osSemaphoreWait(btnSemHandle, osWaitForever);    // blocked until the button ISR
+    osDelay(50);                                     // debounce
+    while (osSemaphoreWait(btnSemHandle, 0) == osOK) {} // drop the bounces
+
+    if (!g_run)                                      // ---------- START ----------
+    {
+      HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adc_buffer, BUFFER_SIZE); // circular DMA, 30 samples
+      HAL_TIM_Base_Start(&htim2);                    // TRGO every 10 ms -> 100 Hz sampling
+      g_run = 1;                                     // release the acquisition task
+      osThreadResume(defaultTaskHandle);             // restart Ryad's NTP / network task
+      osThreadResume(heartBeatTaskHandle);           // restart Ryad's heartbeat task
+      osThreadResume(broadcastTaskHandle);           // restart Ryad's broadcast task
+      log_message("[MASTER] START: acquisition, heartbeat, broadcast, NTP running\r\n");
+    }
+    else                                             // ---------- STOP ----------
+    {
+      osThreadSuspend(defaultTaskHandle);            // pause Ryad's NTP / network task
+      osThreadSuspend(heartBeatTaskHandle);          // pause Ryad's heartbeat task
+      osThreadSuspend(broadcastTaskHandle);          // pause Ryad's broadcast task
+      HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, GPIO_PIN_RESET); // green LED off while stopped
+
+      g_run = 0;                                     // ask AcqTask to stop at a safe point
+      HAL_TIM_Base_Stop(&htim2);                     // no more ADC triggers
+      HAL_ADC_Stop_DMA(&hadc1);                      // stop ADC + DMA
+
+      uint32_t t0 = osKernelSysTick();               // wait until AcqTask is parked
+      while (!g_parked_acq && (osKernelSysTick() - t0 < STOP_TIMEOUT))
+      {
+        osDelay(10);
+      }
+
+      if (g_parked_acq)
+        log_message("[MASTER] STOP: all tasks stopped cleanly\r\n");
+      else
+        log_message("[MASTER] STOP: timeout (acq=%u)\r\n", g_parked_acq);
+    }
+  }
+  /* USER CODE END MasterTask */
+}
+
+/* USER CODE BEGIN Header_AcqTask */
+/**
+* @brief Function implementing the acqTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_AcqTask */
+void AcqTask(void const * argument)
+{
+  /* USER CODE BEGIN AcqTask */
+  osEvent evt;
+  uint8_t log_div = 0;                               // prints only 1 result out of 10 (1 Hz)
+  for (;;)
+  {
+    park_if_stopped(&g_parked_acq);                  // safe point: wait here while stopped
+
+    evt = osSignalWait(SIG_ADC, 200);                // DMA buffer full every 100 ms
+    if (evt.status == osEventSignal && g_run)
+    {
+      uint32_t sum_x = 0, sum_y = 0, sum_z = 0;      // 32-bit accumulators
+      for (int i = 0; i < NB_SAMPLES; i++)           // buffer is interleaved X Y Z X Y Z ...
+      {
+        sum_x += adc_buffer[NB_CHANNELS * i];        // rank 1: IN5 (PA5)
+        sum_y += adc_buffer[NB_CHANNELS * i + 1];    // rank 2: IN3 (PA3)
+        sum_z += adc_buffer[NB_CHANNELS * i + 2];    // rank 3: IN6 (PA6)
+      }
+      avg_x = (uint16_t)(sum_x / NB_SAMPLES);        // mean of X
+      avg_y = (uint16_t)(sum_y / NB_SAMPLES);        // mean of Y
+      avg_z = (uint16_t)(sum_z / NB_SAMPLES);        // mean of Z
+
+      if (++log_div >= 10)                           // 10 x 100 ms = one print per second
+      {
+        log_div = 0;                                 // restart the divider
+        log_message("[ACQ] X=%u Y=%u Z=%u\r\n", avg_x, avg_y, avg_z); // log task prints max 5 msg/s
+      }
+    }
+  }
+  /* USER CODE END AcqTask */
 }
 
 /**
