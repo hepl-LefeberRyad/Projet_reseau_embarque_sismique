@@ -48,7 +48,7 @@
 #define NODE_ID "nucleo-13"
 #define PORT    12345
 
-/* ---- Joao: local part (master task + acquisition) ---- */
+
 #define NB_CHANNELS   3                          // IN5 (X), IN3 (Y), IN6 (Z)
 #define NB_SAMPLES    10                         // samples per axis
 #define BUFFER_SIZE   (NB_CHANNELS * NB_SAMPLES) // 30 DMA transfers per buffer
@@ -81,6 +81,9 @@ osThreadId heartBeatTaskHandle;
 osThreadId broadcastTaskHandle;
 osThreadId masterTaskHandle;
 osThreadId acqTaskHandle;
+osThreadId serverTaskHandle;
+osThreadId clientTaskHandle;
+osThreadId listenTaskHandle;
 osMessageQId messageQueueHandle;
 osMutexId noeudsMutexHandle;
 /* USER CODE BEGIN PV */
@@ -121,6 +124,9 @@ void StartheartBeatTask(void const * argument);
 void StartBroadcastTask(void const * argument);
 void MasterTask(void const * argument);
 void AcqTask(void const * argument);
+void StartServerTask(void const * argument);
+void StartClientTask(void const * argument);
+void StartListenTask(void const * argument);
 
 /* USER CODE BEGIN PFP */
 static void park_if_stopped(volatile uint8_t *parked);
@@ -297,7 +303,7 @@ int main(void)
   MX_ADC1_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
-  // Joao: force DMA continuous requests + end-of-sequence flag
+
   // (needed for circular DMA; CubeMX currently generates DISABLE / SINGLE_CONV)
   hadc1.Init.DMAContinuousRequests = ENABLE;           // keep DMA requests after the first buffer
   hadc1.Init.EOCSelection = ADC_EOC_SEQ_CONV;          // EOC at end of the 3-channel sequence
@@ -320,7 +326,7 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_SEMAPHORES */
   /* add semaphores, ... */
-  osSemaphoreDef(btnSem);                                    // Joao: binary semaphore for the button
+  osSemaphoreDef(btnSem);
   btnSemHandle = osSemaphoreCreate(osSemaphore(btnSem), 1);  // created available (taken once in MasterTask)
   /* USER CODE END RTOS_SEMAPHORES */
 
@@ -361,6 +367,18 @@ int main(void)
   /* definition and creation of acqTask */
   osThreadDef(acqTask, AcqTask, osPriorityNormal, 0, 256);
   acqTaskHandle = osThreadCreate(osThread(acqTask), NULL);
+
+  /* definition and creation of serverTask */
+  osThreadDef(serverTask, StartServerTask, osPriorityBelowNormal, 0, 1024);
+  serverTaskHandle = osThreadCreate(osThread(serverTask), NULL);
+
+  /* definition and creation of clientTask */
+  osThreadDef(clientTask, StartClientTask, osPriorityBelowNormal, 0, 1024);
+  clientTaskHandle = osThreadCreate(osThread(clientTask), NULL);
+
+  /* definition and creation of listenTask */
+  osThreadDef(listenTask, StartListenTask, osPriorityIdle, 0, 1024);
+  listenTaskHandle = osThreadCreate(osThread(listenTask), NULL);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
@@ -473,8 +491,8 @@ static void MX_ADC1_Init(void)
   hadc1.Init.ExternalTrigConv = ADC_EXTERNALTRIGCONV_T2_TRGO;
   hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
   hadc1.Init.NbrOfConversion = 3;
-  hadc1.Init.DMAContinuousRequests = DISABLE;
-  hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+  hadc1.Init.DMAContinuousRequests = ENABLE;
+  hadc1.Init.EOCSelection = ADC_EOC_SEQ_CONV;
   if (HAL_ADC_Init(&hadc1) != HAL_OK)
   {
     Error_Handler();
@@ -917,7 +935,7 @@ void MasterTask(void const * argument)
   /* USER CODE BEGIN MasterTask */
   osSemaphoreWait(btnSemHandle, 0);                  // CMSIS V1 creates it "available": take it once
 
-  // Let Ryad's defaultTask finish MX_LWIP_Init(), then pause its NTP loop until START
+
   while (netif_default == NULL)                      // set by MX_LWIP_Init() once gnetif is added
   {
     osDelay(10);
@@ -938,16 +956,16 @@ void MasterTask(void const * argument)
       HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adc_buffer, BUFFER_SIZE); // circular DMA, 30 samples
       HAL_TIM_Base_Start(&htim2);                    // TRGO every 10 ms -> 100 Hz sampling
       g_run = 1;                                     // release the acquisition task
-      osThreadResume(defaultTaskHandle);             // restart Ryad's NTP / network task
-      osThreadResume(heartBeatTaskHandle);           // restart Ryad's heartbeat task
-      osThreadResume(broadcastTaskHandle);           // restart Ryad's broadcast task
+      osThreadResume(defaultTaskHandle);
+      osThreadResume(heartBeatTaskHandle);
+      osThreadResume(broadcastTaskHandle);
       log_message("[MASTER] START: acquisition, heartbeat, broadcast, NTP running\r\n");
     }
     else                                             // ---------- STOP ----------
     {
-      osThreadSuspend(defaultTaskHandle);            // pause Ryad's NTP / network task
-      osThreadSuspend(heartBeatTaskHandle);          // pause Ryad's heartbeat task
-      osThreadSuspend(broadcastTaskHandle);          // pause Ryad's broadcast task
+      osThreadSuspend(defaultTaskHandle);
+      osThreadSuspend(heartBeatTaskHandle);
+      osThreadSuspend(broadcastTaskHandle);
       HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, GPIO_PIN_RESET); // green LED off while stopped
 
       g_run = 0;                                     // ask AcqTask to stop at a safe point
@@ -1007,6 +1025,60 @@ void AcqTask(void const * argument)
     }
   }
   /* USER CODE END AcqTask */
+}
+
+/* USER CODE BEGIN Header_StartServerTask */
+/**
+* @brief Function implementing the serverTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartServerTask */
+void StartServerTask(void const * argument)
+{
+  /* USER CODE BEGIN StartServerTask */
+  /* Infinite loop */
+  for(;;)
+  {
+    osDelay(1);
+  }
+  /* USER CODE END StartServerTask */
+}
+
+/* USER CODE BEGIN Header_StartClientTask */
+/**
+* @brief Function implementing the clientTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartClientTask */
+void StartClientTask(void const * argument)
+{
+  /* USER CODE BEGIN StartClientTask */
+  /* Infinite loop */
+  for(;;)
+  {
+    osDelay(1);
+  }
+  /* USER CODE END StartClientTask */
+}
+
+/* USER CODE BEGIN Header_StartListenTask */
+/**
+* @brief Function implementing the listenTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartListenTask */
+void StartListenTask(void const * argument)
+{
+  /* USER CODE BEGIN StartListenTask */
+  /* Infinite loop */
+  for(;;)
+  {
+    osDelay(1);
+  }
+  /* USER CODE END StartListenTask */
 }
 
 /**
