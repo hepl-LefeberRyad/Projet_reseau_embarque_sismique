@@ -123,7 +123,7 @@ void MasterTask(void const * argument);
 void AcqTask(void const * argument);
 
 /* USER CODE BEGIN PFP */
-static void park_if_stopped(volatile uint8_t *parked);  // Joao: safe stop point for AcqTask
+static void park_if_stopped(volatile uint8_t *parked);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -364,7 +364,7 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
-  // Joao: system starts stopped, the USER button (master task) starts it
+
   osThreadSuspend(heartBeatTaskHandle);                      // heartbeat paused until START
   osThreadSuspend(broadcastTaskHandle);                      // broadcast paused until START
   /* USER CODE END RTOS_THREADS */
