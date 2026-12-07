@@ -64,7 +64,7 @@ typedef struct
 #define SIG_ADC       0x01                       // signal: DMA buffer full (ISR -> AcqTask)
 #define STOP_TIMEOUT  2000                       // max wait (ms) for tasks to stop cleanly
 
-#define SEUIL_ALERTE     1000
+#define SEUIL_ALERTE     30
 #define MAX_NOEUDS       14
 #define TIMEOUT_NOEUD_MS 95000
 #define PERIODE_SYNC_MS  60000
@@ -1254,7 +1254,7 @@ void AcqTask(void const * argument)
         win_dma0 = g_dma_count;
 
         // One line per second: moving average, RMS amplitude and timing
-        log_message("X=%u Y=%u Z=%u | RMS X=%u Y=%u Z=%u N=%lu mg | %lu ms\r\n",
+        log_message("X=%u Y=%u Z=%u | RMS X=%u Y=%u Z=%u N=%lu mg | %lu ms %lu DMA\r\n",
                     g_ma[0], g_ma[1], g_ma[2],
                     g_rms_mg[0], g_rms_mg[1], g_rms_mg[2], (unsigned long)g_rms_norm_mg,
                     (unsigned long)dt, (unsigned long)ndma);
