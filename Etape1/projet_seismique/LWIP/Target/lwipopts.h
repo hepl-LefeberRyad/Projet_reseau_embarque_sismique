@@ -117,7 +117,7 @@
 #define CHECKSUM_CHECK_ICMP6 0
 /*-----------------------------------------------------------------------------*/
 /* USER CODE BEGIN 1 */
-
+#define MEMP_NUM_NETCONN 8
 
 /* USER CODE END 1 */
 
