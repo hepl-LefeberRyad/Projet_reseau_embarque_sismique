@@ -64,7 +64,7 @@ typedef struct
 #define SIG_ADC       0x01                       // signal: DMA buffer full (ISR -> AcqTask)
 #define STOP_TIMEOUT  2000                       // max wait (ms) for tasks to stop cleanly
 
-#define SEUIL_ALERTE     1000
+#define SEUIL_ALERTE     50
 #define MAX_NOEUDS       14
 #define TIMEOUT_NOEUD_MS 95000
 #define PERIODE_SYNC_MS  60000
