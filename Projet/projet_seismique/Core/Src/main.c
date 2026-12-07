@@ -73,7 +73,7 @@ typedef struct
 #define MA_WINDOW     100                        // moving average length: 100 samples = 1 s at 100 Hz
 #define RMS_WINDOW    100                        // RMS computed on 100 samples = 1 s
 #define COUNTS_PER_G  409                        // ADXL335 ~330 mV/g, 12-bit ADC 3.3 V -> 0.806 mV/count
-#define QUAKE_THRESHOLD_MG 30                    // RMS above this (in mg) = shake detected (to calibrate)
+#define QUAKE_THRESHOLD_MG 50                    // RMS above this (in mg) = shake detected (~3x rest noise after filtering)
 
 
 /* USER CODE END PD */
@@ -157,6 +157,10 @@ static uint32_t win_dma0 = 0;          // DMA counter value at the start of the 
 volatile uint16_t g_ma[NB_CHANNELS];     // moving average per axis (ADC counts)
 volatile uint16_t g_rms_mg[NB_CHANNELS]; // RMS amplitude per axis over the last second (mg)
 volatile uint8_t  g_quake = 0;           // 1 = shake currently detected
+// 4-sample low-pass filter before the RMS (removes 25/50 Hz interference)
+static uint16_t lp_hist[NB_CHANNELS][4];   // last 4 raw samples per axis
+static uint32_t lp_sum[NB_CHANNELS];       // running sum of these 4 samples
+static uint8_t  lp_idx = 0;                // circular index (shared by the 3 axes)
 volatile uint32_t g_rms_norm_mg = 0;    // RMS norm sqrt(X2+Y2+Z2) of the last second (mg), sent to publier_rms()
 /* USER CODE END PV */
 
@@ -450,6 +454,9 @@ static void dsp_reset(void)
   warmup = 1;                                        // ignore detection during the first second
   g_quake = 0;                                       // no shake at start
   g_rms_norm_mg = 0;                                 // no vibration measured yet
+  memset(lp_hist, 0, sizeof(lp_hist));               // empty low-pass filters
+  memset(lp_sum, 0, sizeof(lp_sum));
+  lp_idx = 0;
   publier_rms(0);                                    // server sends 0 until the first valid second
   win_t0   = osKernelSysTick();                      // start time of the first window
   win_dma0 = g_dma_count;                            // DMA count at the start of the window
@@ -1206,12 +1213,19 @@ void AcqTask(void const * argument)
     {
       for (int a = 0; a < NB_CHANNELS; a++)          // a = 0:X, 1:Y, 2:Z (interleaved buffer)
       {
-        uint16_t raw = adc_buffer[NB_CHANNELS * i + a];  // raw ADC sample
+        uint16_t smp = adc_buffer[NB_CHANNELS * i + a];  // raw ADC sample
+        // 4-sample low-pass filter: removes the 25/50 Hz interference seen on the raw samples
+        lp_sum[a] -= lp_hist[a][lp_idx];                 // remove the oldest of the 4 samples
+        lp_hist[a][lp_idx] = smp;                        // store the newest
+        lp_sum[a] += smp;
+        uint16_t raw = (ma[a].count < 4) ? smp           // first 3 samples: filter not full yet
+                                         : (uint16_t)(lp_sum[a] / 4); // filtered sample (mean of last 4)
         uint16_t avg = ma_update(&ma[a], raw);           // 1 s moving average = static level (gravity + offset)
         int32_t  dev = (int32_t)raw - (int32_t)avg;      // dynamic part = vibration
         rms_sumsq[a] += (uint32_t)(dev * dev);           // accumulate squares for the RMS
         g_ma[a] = avg;                                   // keep last average for other tasks
       }
+      lp_idx = (lp_idx + 1) % 4;                     // next slot of the low-pass filters
       rms_n++;                                       // one more sample in the RMS window
 
       if (rms_n >= RMS_WINDOW)                       // 100 samples = 1 s -> compute RMS
@@ -1254,7 +1268,7 @@ void AcqTask(void const * argument)
         win_dma0 = g_dma_count;
 
         // One line per second: moving average, RMS amplitude and timing
-        log_message("X=%u Y=%u Z=%u | RMS X=%u Y=%u Z=%u N=%lu mg | %lu ms\r\n",
+        log_message("[DSP] MA X=%u Y=%u Z=%u | RMS X=%u Y=%u Z=%u N=%lu mg | %lu ms %lu DMA\r\n",
                     g_ma[0], g_ma[1], g_ma[2],
                     g_rms_mg[0], g_rms_mg[1], g_rms_mg[2], (unsigned long)g_rms_norm_mg,
                     (unsigned long)dt, (unsigned long)ndma);
@@ -1263,11 +1277,12 @@ void AcqTask(void const * argument)
         {
           warmup = 0;                                // detection enabled from now on
         }
-        else if (max_mg > QUAKE_THRESHOLD_MG)        // ---- shake detected ----
+        else if (max_mg > QUAKE_THRESHOLD_MG)        // ---- shake in progress ----
         {
+          if (!g_quake)                              // print only when the shake starts
+            log_message("[SEISME] Secousse ! amplitude max = %u mg (axe %c)\r\n",
+                        max_mg, axis_name[max_axis]);
           g_quake = 1;
-          log_message("[SEISME] Secousse ! amplitude max = %u mg (axe %c)\r\n",
-                      max_mg, axis_name[max_axis]);
         }
         else if (g_quake)                            // ---- shake just ended ----
         {
