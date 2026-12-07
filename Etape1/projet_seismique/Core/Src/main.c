@@ -32,7 +32,6 @@
 #include "lwip/udp.h"
 #include "lwip/dns.h"
 #include "lwip/netif.h"
-#include <stdlib.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -46,7 +45,7 @@
 #define NTP_SERVER "be.pool.ntp.org"
 #define NTP_PORT 123
 #define NTP_TIMESTAMP_DELTA 2208988800UL
-#define NODE_ID "nucleo-11"
+#define NODE_ID "nucleo-13"
 #define PORT    12345
 
 
@@ -56,12 +55,6 @@
 
 #define SIG_ADC       0x01                       // signal: DMA buffer full (ISR -> AcqTask)
 #define STOP_TIMEOUT  2000                       // max wait (ms) for tasks to stop cleanly
-
-#define SEUIL_ALERTE     1000
-#define MAX_NOEUDS       14
-#define TIMEOUT_NOEUD_MS 95000
-#define PERIODE_SYNC_MS  60000
-
 
 /* USER CODE END PD */
 
@@ -99,12 +92,12 @@ typedef struct {
     char    text[MAX_MSG_LEN];
 } Message_t;
 
-extern struct netif gnetif;
+extern struct netif gnetif;                     /* défini dans lwip.c */
 static struct udp_pcb *ntp_pcb;
 static bool is_synced = false;
 
-
-uint16_t adc_buffer[BUFFER_SIZE];      // DMA buffer, interleaved: X0 Y0 Z0 X1 Y1 Z1
+/* ---- Joao: local part (master task + acquisition) ---- */
+uint16_t adc_buffer[BUFFER_SIZE];      // DMA buffer, interleaved: X0 Y0 Z0 X1 Y1 Z1 ...
 volatile uint16_t avg_x = 0;           // mean of the 10 X samples (IN5 / PA5)
 volatile uint16_t avg_y = 0;           // mean of the 10 Y samples (IN3 / PA3)
 volatile uint16_t avg_z = 0;           // mean of the 10 Z samples (IN6 / PA6)
@@ -114,20 +107,6 @@ osSemaphoreId btnSemHandle;            // binary semaphore: button ISR -> master
 // Start / stop handshake between the master and the acquisition task
 volatile uint8_t g_run = 0;            // 1 = acquisition running, 0 = acquisition stopped
 volatile uint8_t g_parked_acq = 0;     // 1 = AcqTask is stopped at a safe point
-
-typedef struct {
-    bool      actif;
-    char      id[24];
-    ip_addr_t ip;
-    uint32_t  vu_ms;
-    bool      a_des_donnees;
-    int32_t   norme_rms;
-    bool      alerte;
-    char      timestamp[24];
-} Noeud_t;
-
-static Noeud_t noeuds[MAX_NOEUDS];
-static int32_t rms_local;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -253,7 +232,7 @@ static void lire_timestamp(char *buf, int taille)
              2000 + d.Year, d.Month, d.Date, t.Hours, t.Minutes, t.Seconds);
 }
 
-
+/* ---- Joao: local part (master task + acquisition) ---- */
 
 // DMA has filled the 30-element buffer (every 100 ms): wake up the acquisition task
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
@@ -285,90 +264,6 @@ static void park_if_stopped(volatile uint8_t *parked)
     }
     *parked = 0;                                     // running again
   }
-}
-
-static uint32_t maintenant_ms(void)
-{
-    return osKernelSysTick() * portTICK_PERIOD_MS;
-}
-
-static void attendre_reseau(void)
-{
-    while (!netif_is_up(&gnetif) || ip4_addr_isany_val(*netif_ip4_addr(&gnetif)))
-        osDelay(100);
-}
-
-static bool json_texte(const char *json, const char *cle, char *out, int taille)
-{
-    char motif[32];
-    snprintf(motif, sizeof(motif), "\"%s\"", cle);
-    const char *p = strstr(json, motif);
-    if (p == NULL) return false;
-    p += strlen(motif);
-    while (*p == ' ' || *p == ':') p++;
-    if (*p != '"') return false;
-    p++;
-    int i = 0;
-    while (*p != '\0' && *p != '"' && i < taille - 1) out[i++] = *p++;
-    out[i] = '\0';
-    return true;
-}
-
-static int32_t json_entier(const char *json, const char *cle)
-{
-    char motif[32];
-    snprintf(motif, sizeof(motif), "\"%s\"", cle);
-    const char *p = strstr(json, motif);
-    if (p == NULL) return 0;
-    p += strlen(motif);
-    while (*p == ' ' || *p == ':') p++;
-    return (int32_t)strtol(p, NULL, 10);
-}
-
-/* Cherche un noeud par son IP, le crée s'il n'existe pas.
- * À appeler avec noeudsMutex pris. Retourne NULL si la table est pleine. */
-static Noeud_t *trouver_noeud(const ip_addr_t *ip)
-{
-    for (int i = 0; i < MAX_NOEUDS; i++)
-        if (noeuds[i].actif && ip_addr_cmp(&noeuds[i].ip, ip)) return &noeuds[i];
-    for (int i = 0; i < MAX_NOEUDS; i++) {
-        if (!noeuds[i].actif) {
-            memset(&noeuds[i], 0, sizeof(Noeud_t));
-            noeuds[i].actif = true;
-            ip_addr_copy(noeuds[i].ip, *ip);
-            return &noeuds[i];
-        }
-    }
-    return NULL;
-}
-
-/* LIEN AVEC LA PARTIE LOCALE :
- * la tâche de traitement appelle cette fonction après chaque calcul de RMS (1 s). */
-void publier_rms(int32_t norme)
-{
-    osMutexWait(noeudsMutexHandle, osWaitForever);
-    rms_local = norme;
-    osMutexRelease(noeudsMutexHandle);
-}
-
-static int construire_message_data(char *json, int taille)
-{
-    int32_t norme;
-    char ts[24];
-
-    osMutexWait(noeudsMutexHandle, osWaitForever);
-    norme = rms_local;
-    osMutexRelease(noeudsMutexHandle);
-
-    bool alerte = norme > SEUIL_ALERTE;
-    lire_timestamp(ts, sizeof(ts));
-
-    int n = snprintf(json, taille,
-        "{\"type\":\"data\",\"id\":\"%s\",\"timestamp\":\"%s\","
-        "\"acceleration\":{\"Norme RMS\":%ld},\"status\":\"%s\"}",
-        NODE_ID, ts, (long)norme, alerte ? "alerte" : "normal");
-    if (n >= taille) n = taille - 1;
-    return n;
 }
 /* USER CODE END 0 */
 
@@ -482,7 +377,7 @@ int main(void)
   clientTaskHandle = osThreadCreate(osThread(clientTask), NULL);
 
   /* definition and creation of listenTask */
-  osThreadDef(listenTask, StartListenTask, osPriorityBelowNormal, 0, 1024);
+  osThreadDef(listenTask, StartListenTask, osPriorityIdle, 0, 1024);
   listenTaskHandle = osThreadCreate(osThread(listenTask), NULL);
 
   /* USER CODE BEGIN RTOS_THREADS */
@@ -1142,48 +1037,10 @@ void AcqTask(void const * argument)
 void StartServerTask(void const * argument)
 {
   /* USER CODE BEGIN StartServerTask */
-  attendre_reseau();
-
-  struct netconn *conn, *newconn;
-  struct netbuf *buf;
-  char data[256];
-  u16_t len;
-
-  conn = netconn_new(NETCONN_TCP);
-  netconn_bind(conn, IP_ADDR_ANY, PORT);
-  netconn_listen(conn);
-  netconn_set_recvtimeout(conn, 1000);
-  for(;;) {
-    if (netconn_accept(conn, &newconn) == ERR_OK) {
-      netconn_set_recvtimeout(newconn, 2000);
-      if (netconn_recv(newconn, &buf) == ERR_OK) {
-        len = netbuf_copy(buf, data, sizeof(data) - 1);
-        data[len] = '\0';
-        netbuf_delete(buf);
-
-        char type[16] = "", id[24] = "?";
-        json_texte(data, "type", type, sizeof(type));
-        json_texte(data, "id", id, sizeof(id));
-
-        if (strcmp(type, "request") == 0) {
-          char reponse[256];
-          int n = construire_message_data(reponse, sizeof(reponse));
-          netconn_write(newconn, reponse, n, NETCONN_COPY);
-          log_message("[SERVER] Requete de %s -> donnees envoyees\r\n", id);
-        }
-        else {
-          log_message("[SERVER] Message inconnu : %s\r\n", data);
-        }
-      }
-      else {
-        log_message("[SERVER] No reception.\r\n");
-      }
-      netconn_close(newconn);
-      netconn_delete(newconn);
-    }
-    else {
-    }
-    osDelay(50);
+  /* Infinite loop */
+  for(;;)
+  {
+    osDelay(1);
   }
   /* USER CODE END StartServerTask */
 }
@@ -1198,83 +1055,10 @@ void StartServerTask(void const * argument)
 void StartClientTask(void const * argument)
 {
   /* USER CODE BEGIN StartClientTask */
-  attendre_reseau();
-
+  /* Infinite loop */
   for(;;)
   {
-    osDelay(PERIODE_SYNC_MS);
-
-    ip_addr_t dest[MAX_NOEUDS];
-    char ids[MAX_NOEUDS][24];
-    int nb = 0;
-    osMutexWait(noeudsMutexHandle, osWaitForever);
-    for (int i = 0; i < MAX_NOEUDS; i++) {
-      if (noeuds[i].actif) {
-        ip_addr_copy(dest[nb], noeuds[i].ip);
-        strcpy(ids[nb], noeuds[i].id);
-        nb++;
-      }
-    }
-    osMutexRelease(noeudsMutexHandle);
-
-    if (nb == 0) {
-      log_message("[CLIENT] Aucun noeud detecte\r\n");
-      continue;
-    }
-
-    char requete[80];
-    int lr = snprintf(requete, sizeof(requete), "{\"type\":\"request\",\"id\":\"%s\"}", NODE_ID);
-
-    for (int i = 0; i < nb; i++)
-    {
-      struct netconn *conn = netconn_new(NETCONN_TCP);
-      if (conn == NULL) {
-        log_message("[CLIENT] No connection available.\r\n");
-        continue;
-      }
-      netconn_set_recvtimeout(conn, 2000);
-
-      if (netconn_connect(conn, &dest[i], PORT) == ERR_OK) {
-        netconn_write(conn, requete, lr, NETCONN_COPY);
-
-        struct netbuf *buf;
-        if (netconn_recv(conn, &buf) == ERR_OK) {
-          char rep[256];
-          u16_t len = netbuf_copy(buf, rep, sizeof(rep) - 1);
-          rep[len] = '\0';
-          netbuf_delete(buf);
-
-          char status[16] = "normal", ts[24] = "";
-          int32_t norme = 0;
-          json_texte(rep, "status", status, sizeof(status));
-          json_texte(rep, "timestamp", ts, sizeof(ts));
-          const char *acc = strstr(rep, "\"acceleration\"");
-          if (acc != NULL) {
-            norme = json_entier(acc, "Norme RMS");
-          }
-
-          osMutexWait(noeudsMutexHandle, osWaitForever);
-          Noeud_t *nd = trouver_noeud(&dest[i]);
-          if (nd != NULL) {
-            nd->a_des_donnees = true;
-            nd->norme_rms = norme;
-            nd->alerte = (strcmp(status, "alerte") == 0);
-            strcpy(nd->timestamp, ts);
-          }
-          osMutexRelease(noeudsMutexHandle);
-
-          log_message("[CLIENT] %s : Norme RMS=%ld %s\r\n", ids[i], (long)norme, status);
-        }
-        else {
-          log_message("[CLIENT] %s ne repond pas\r\n", ids[i]);
-        }
-      }
-      else {
-        log_message("[CLIENT] Could not reach %s.\r\n", ids[i]);
-      }
-      netconn_close(conn);
-      netconn_delete(conn);
-    }
+    osDelay(1);
   }
   /* USER CODE END StartClientTask */
 }
@@ -1289,50 +1073,10 @@ void StartClientTask(void const * argument)
 void StartListenTask(void const * argument)
 {
   /* USER CODE BEGIN StartListenTask */
-  attendre_reseau();
-
-  struct netconn *conn;
-  struct netbuf *buf;
-
-  conn = netconn_new(NETCONN_UDP);
-  netconn_bind(conn, IP_ADDR_ANY, PORT);
-  netconn_set_recvtimeout(conn, 1000);
-
+  /* Infinite loop */
   for(;;)
   {
-    if (netconn_recv(conn, &buf) == ERR_OK) {
-      char msg[256], type[16] = "", id[24] = "?";
-      ip_addr_t src;
-      ip_addr_copy(src, *netbuf_fromaddr(buf));
-      u16_t n = netbuf_copy(buf, msg, sizeof(msg) - 1);
-      msg[n] = '\0';
-      netbuf_delete(buf);
-
-      bool moi = ip_addr_cmp(&src, &gnetif.ip_addr);
-      if (!moi && json_texte(msg, "type", type, sizeof(type)) && strcmp(type, "presence") == 0) {
-        json_texte(msg, "id", id, sizeof(id));
-        osMutexWait(noeudsMutexHandle, osWaitForever);
-        Noeud_t *nd = trouver_noeud(&src);
-        bool nouveau = (nd != NULL && nd->vu_ms == 0);
-        if (nd != NULL) {
-          strcpy(nd->id, id);
-          nd->vu_ms = maintenant_ms();
-          if (nd->vu_ms == 0) nd->vu_ms = 1;
-        }
-        osMutexRelease(noeudsMutexHandle);
-        if (nouveau) log_message("[LISTEN] Nouveau noeud : %s (%s)\r\n", id, ipaddr_ntoa(&src));
-      }
-    }
-
-    uint32_t now = maintenant_ms();
-    osMutexWait(noeudsMutexHandle, osWaitForever);
-    for (int i = 0; i < MAX_NOEUDS; i++) {
-      if (noeuds[i].actif && now - noeuds[i].vu_ms > TIMEOUT_NOEUD_MS) {
-        noeuds[i].actif = false;
-        log_message("[LISTEN] Noeud perdu : %s\r\n", noeuds[i].id);
-      }
-    }
-    osMutexRelease(noeudsMutexHandle);
+    osDelay(1);
   }
   /* USER CODE END StartListenTask */
 }
