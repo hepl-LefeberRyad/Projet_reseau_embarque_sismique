@@ -1268,8 +1268,7 @@ void AcqTask(void const * argument)
         win_dma0 = g_dma_count;
 
         // One line per second: moving average, RMS amplitude and timing
-        // test de temps | %lu ms %lu DMA
-        log_message("[DSP] MA X=%u Y=%u Z=%u | RMS X=%u Y=%u Z=%u N=%lu mg \r\n",
+        log_message("[DSP] MA X=%u Y=%u Z=%u | RMS X=%u Y=%u Z=%u N=%lu mg | %lu ms %lu DMA\r\n",
                     g_ma[0], g_ma[1], g_ma[2],
                     g_rms_mg[0], g_rms_mg[1], g_rms_mg[2], (unsigned long)g_rms_norm_mg,
                     (unsigned long)dt, (unsigned long)ndma);
