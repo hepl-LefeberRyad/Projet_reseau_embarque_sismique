@@ -37,7 +37,14 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-
+// Moving average state for one axis (circular buffer + running sum)
+typedef struct
+{
+  uint16_t buf[100];                   // last MA_WINDOW raw samples (size = MA_WINDOW)
+  uint32_t sum;                        // running sum of the samples in buf
+  uint16_t idx;                        // next write position in buf
+  uint16_t count;                      // number of valid samples (< MA_WINDOW during warm-up)
+} MovAvg_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -61,6 +68,12 @@
 #define MAX_NOEUDS       14
 #define TIMEOUT_NOEUD_MS 95000
 #define PERIODE_SYNC_MS  60000
+
+/* ---- Seismic processing ---- */
+#define MA_WINDOW     100                        // moving average length: 100 samples = 1 s at 100 Hz
+#define RMS_WINDOW    100                        // RMS computed on 100 samples = 1 s
+#define COUNTS_PER_G  409                        // ADXL335 ~330 mV/g, 12-bit ADC 3.3 V -> 0.806 mV/count
+#define QUAKE_THRESHOLD_MG 30                    // RMS above this (in mg) = shake detected (to calibrate)
 
 
 /* USER CODE END PD */
@@ -128,6 +141,23 @@ typedef struct {
 
 static Noeud_t noeuds[MAX_NOEUDS];
 static int32_t rms_local;
+
+// Seismic processing state (only used by AcqTask)
+static MovAvg_t ma[NB_CHANNELS];       // one moving average per axis (X, Y, Z)
+static uint32_t rms_sumsq[NB_CHANNELS];// sum of squared deviations over the current 1 s window
+static uint16_t rms_n = 0;             // samples accumulated in the current RMS window
+static uint8_t  warmup = 1;            // 1 = first window after START, moving average not settled
+
+// Timing check counters
+volatile uint32_t g_dma_count = 0;     // DMA "buffer full" interrupts (expected: 10 per second)
+static uint32_t win_t0 = 0;            // tick at the start of the current 1 s window
+static uint32_t win_dma0 = 0;          // DMA counter value at the start of the window
+
+// Results shared with other tasks (e.g. network alert in a later step)
+volatile uint16_t g_ma[NB_CHANNELS];     // moving average per axis (ADC counts)
+volatile uint16_t g_rms_mg[NB_CHANNELS]; // RMS amplitude per axis over the last second (mg)
+volatile uint8_t  g_quake = 0;           // 1 = shake currently detected
+volatile uint32_t g_rms_norm_mg = 0;    // RMS norm sqrt(X2+Y2+Z2) of the last second (mg), sent to publier_rms()
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -260,6 +290,7 @@ void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
 {
   if (hadc->Instance == ADC1 && acqTaskHandle != NULL)
   {
+    g_dma_count++;                               // count DMA buffers for the timing check
     osSignalSet(acqTaskHandle, SIG_ADC);         // ISR-safe: short ISR, work done in the task
   }
 }
@@ -369,6 +400,59 @@ static int construire_message_data(char *json, int taille)
         NODE_ID, ts, (long)norme, alerte ? "alerte" : "normal");
     if (n >= taille) n = taille - 1;
     return n;
+}
+
+/* ------------------- Seismic processing helpers ------------------- */
+
+// Add one sample to the moving average and return the new average
+static uint16_t ma_update(MovAvg_t *m, uint16_t x)
+{
+  if (m->count == MA_WINDOW)
+    m->sum -= m->buf[m->idx];                        // window full: remove the oldest sample
+  else
+    m->count++;                                      // warm-up: window not full yet
+
+  m->buf[m->idx] = x;                                // store the newest sample
+  m->sum += x;                                       // update the running sum
+  m->idx = (m->idx + 1) % MA_WINDOW;                 // move the circular index
+
+  return (uint16_t)(m->sum / m->count);              // average of the samples in the window
+}
+
+// Integer square root (no math library / float needed)
+static uint32_t isqrt64(uint64_t v)
+{
+  uint64_t res = 0;
+  uint64_t bit = (uint64_t)1 << 62;                  // highest power of 4 <= 2^63
+  while (bit > v) bit >>= 2;                         // start from the highest useful bit
+  while (bit != 0)
+  {
+    if (v >= res + bit)
+    {
+      v  -= res + bit;
+      res = (res >> 1) + bit;
+    }
+    else
+    {
+      res >>= 1;
+    }
+    bit >>= 2;
+  }
+  return (uint32_t)res;
+}
+
+// Clear all processing state (called at each START)
+static void dsp_reset(void)
+{
+  memset(ma, 0, sizeof(ma));                         // empty moving averages
+  memset(rms_sumsq, 0, sizeof(rms_sumsq));           // empty RMS accumulators
+  rms_n  = 0;                                        // new RMS window
+  warmup = 1;                                        // ignore detection during the first second
+  g_quake = 0;                                       // no shake at start
+  g_rms_norm_mg = 0;                                 // no vibration measured yet
+  publier_rms(0);                                    // server sends 0 until the first valid second
+  win_t0   = osKernelSysTick();                      // start time of the first window
+  win_dma0 = g_dma_count;                            // DMA count at the start of the window
 }
 /* USER CODE END 0 */
 
@@ -1103,29 +1187,93 @@ void AcqTask(void const * argument)
 {
   /* USER CODE BEGIN AcqTask */
   osEvent evt;
-  uint8_t log_div = 0;                               // prints only 1 result out of 10 (1 Hz)
+  const char axis_name[NB_CHANNELS] = {'X', 'Y', 'Z'};  // labels for the log messages
+
   for (;;)
   {
-    park_if_stopped(&g_parked_acq);                  // safe point: wait here while stopped
-
-    evt = osSignalWait(SIG_ADC, 200);                // DMA buffer full every 100 ms
-    if (evt.status == osEventSignal && g_run)
+    if (!g_run)
     {
-      uint32_t sum_x = 0, sum_y = 0, sum_z = 0;      // 32-bit accumulators
-      for (int i = 0; i < NB_SAMPLES; i++)           // buffer is interleaved X Y Z X Y Z ...
-      {
-        sum_x += adc_buffer[NB_CHANNELS * i];        // rank 1: IN5 (PA5)
-        sum_y += adc_buffer[NB_CHANNELS * i + 1];    // rank 2: IN3 (PA3)
-        sum_z += adc_buffer[NB_CHANNELS * i + 2];    // rank 3: IN6 (PA6)
-      }
-      avg_x = (uint16_t)(sum_x / NB_SAMPLES);        // mean of X
-      avg_y = (uint16_t)(sum_y / NB_SAMPLES);        // mean of Y
-      avg_z = (uint16_t)(sum_z / NB_SAMPLES);        // mean of Z
+      park_if_stopped(&g_parked_acq);                // safe point: wait here while stopped
+      dsp_reset();                                   // START again: restart processing from zero
+    }
 
-      if (++log_div >= 10)                           // 10 x 100 ms = one print per second
+    evt = osSignalWait(SIG_ADC, 200);                // DMA buffer full every 100 ms (10 samples/axis)
+    if (evt.status != osEventSignal || !g_run)
+      continue;                                      // timeout or stopped meanwhile
+
+    // Process every raw sample of the buffer (100 Hz per axis)
+    for (int i = 0; i < NB_SAMPLES; i++)
+    {
+      for (int a = 0; a < NB_CHANNELS; a++)          // a = 0:X, 1:Y, 2:Z (interleaved buffer)
       {
-        log_div = 0;                                 // restart the divider
-        log_message("[ACQ] X=%u Y=%u Z=%u\r\n", avg_x, avg_y, avg_z); // log task prints max 5 msg/s
+        uint16_t raw = adc_buffer[NB_CHANNELS * i + a];  // raw ADC sample
+        uint16_t avg = ma_update(&ma[a], raw);           // 1 s moving average = static level (gravity + offset)
+        int32_t  dev = (int32_t)raw - (int32_t)avg;      // dynamic part = vibration
+        rms_sumsq[a] += (uint32_t)(dev * dev);           // accumulate squares for the RMS
+        g_ma[a] = avg;                                   // keep last average for other tasks
+      }
+      rms_n++;                                       // one more sample in the RMS window
+
+      if (rms_n >= RMS_WINDOW)                       // 100 samples = 1 s -> compute RMS
+      {
+        uint16_t max_mg = 0;                         // largest RMS among the 3 axes
+        int      max_axis = 0;                       // axis with the largest RMS
+
+        for (int a = 0; a < NB_CHANNELS; a++)
+        {
+          // RMS in mg = sqrt(mean(dev^2)) * 1000 / COUNTS_PER_G, done in integers
+          uint64_t ms = ((uint64_t)rms_sumsq[a] * 1000000ULL) /
+                        ((uint64_t)RMS_WINDOW * COUNTS_PER_G * COUNTS_PER_G);
+          g_rms_mg[a] = (uint16_t)isqrt64(ms);       // RMS amplitude of this axis (mg)
+          rms_sumsq[a] = 0;                          // start a new 1 s window
+
+          if (g_rms_mg[a] > max_mg)
+          {
+            max_mg   = g_rms_mg[a];
+            max_axis = a;
+          }
+        }
+        rms_n = 0;                                   // start a new 1 s window
+
+        // RMS norm of the 3 axes = sqrt(X^2 + Y^2 + Z^2), in mg
+        uint64_t n2 = (uint64_t)g_rms_mg[0] * g_rms_mg[0]
+                    + (uint64_t)g_rms_mg[1] * g_rms_mg[1]
+                    + (uint64_t)g_rms_mg[2] * g_rms_mg[2];
+        g_rms_norm_mg = isqrt64(n2);                 // global vibration amplitude (mg)
+
+        // Hand the value to the network part (server -> "Norme RMS", alert above SEUIL_ALERTE)
+        // First second after START: moving average not settled yet -> publish 0
+        publier_rms(warmup ? 0 : (int32_t)g_rms_norm_mg);
+
+        // One line per second: moving average (counts) + RMS amplitude (mg)
+        // Timing check: time and DMA buffers needed for these 100 samples
+        uint32_t now  = osKernelSysTick();           // current tick (1 tick = 1 ms)
+        uint32_t dt   = now - win_t0;                // window duration, expected ~1000 ms
+        uint32_t ndma = g_dma_count - win_dma0;      // DMA buffers in the window, expected 10
+        win_t0   = now;                              // next window starts now
+        win_dma0 = g_dma_count;
+
+        // One line per second: moving average, RMS amplitude and timing
+        log_message("X=%u Y=%u Z=%u | RMS X=%u Y=%u Z=%u N=%lu mg | %lu ms\r\n",
+                    g_ma[0], g_ma[1], g_ma[2],
+                    g_rms_mg[0], g_rms_mg[1], g_rms_mg[2], (unsigned long)g_rms_norm_mg,
+                    (unsigned long)dt, (unsigned long)ndma);
+
+        if (warmup)                                  // first second: average not settled yet
+        {
+          warmup = 0;                                // detection enabled from now on
+        }
+        else if (max_mg > QUAKE_THRESHOLD_MG)        // ---- shake detected ----
+        {
+          g_quake = 1;
+          log_message("[SEISME] Secousse ! amplitude max = %u mg (axe %c)\r\n",
+                      max_mg, axis_name[max_axis]);
+        }
+        else if (g_quake)                            // ---- shake just ended ----
+        {
+          g_quake = 0;
+          log_message("[SEISME] Fin de secousse\r\n");
+        }
       }
     }
   }
