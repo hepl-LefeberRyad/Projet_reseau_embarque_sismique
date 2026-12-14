@@ -95,6 +95,7 @@ typedef struct __attribute__((packed))
 /* ---- Seismic processing ---- */
 #define MA_WINDOW     100                        // moving average length: 100 samples = 1 s at 100 Hz
 #define RMS_WINDOW    100                        // RMS computed on 100 samples = 1 s
+#define LP_LEN        10                         // low-pass moving average length (noise reduction): 10 samples = 100 ms
 #define COUNTS_PER_G  409                        // ADXL335 ~330 mV/g, 12-bit ADC 3.3 V -> 0.806 mV/count
 
 /* ---- Detection, 60 s window and collective alarm ---- */
@@ -212,9 +213,9 @@ static uint32_t win_dma0 = 0;          // DMA counter value at the start of the 
 volatile uint16_t g_ma[NB_CHANNELS];     // moving average per axis (ADC counts)
 volatile uint16_t g_rms_mg[NB_CHANNELS]; // RMS amplitude per axis over the last second (mg)
 volatile uint8_t  g_quake = 0;           // 1 = shake currently detected
-// 4-sample low-pass filter before the RMS (removes 25/50 Hz interference)
-static uint16_t lp_hist[NB_CHANNELS][4];   // last 4 raw samples per axis
-static uint32_t lp_sum[NB_CHANNELS];       // running sum of these 4 samples
+// LP_LEN-sample low-pass filter before the RMS (reduces the measurement noise)
+static uint16_t lp_hist[NB_CHANNELS][LP_LEN]; // last LP_LEN raw samples per axis
+static uint32_t lp_sum[NB_CHANNELS];       // running sum of these LP_LEN samples
 static uint8_t  lp_idx = 0;                // circular index (shared by the 3 axes)
 volatile uint32_t g_rms_norm_mg = 0;    // RMS norm sqrt(X2+Y2+Z2) of the last second (mg), sent to publier_rms()
 
@@ -1635,18 +1636,18 @@ void AcqTask(void const * argument)
       for (int a = 0; a < NB_CHANNELS; a++)          // a = 0:X, 1:Y, 2:Z (interleaved buffer)
       {
         uint16_t smp = adc_buffer[NB_CHANNELS * i + a];  // raw ADC sample
-        // 4-sample low-pass filter: removes the 25/50 Hz interference seen on the raw samples
-        lp_sum[a] -= lp_hist[a][lp_idx];                 // remove the oldest of the 4 samples
+        // LP_LEN-sample low-pass filter: averages the raw samples to reduce the noise
+        lp_sum[a] -= lp_hist[a][lp_idx];                 // remove the oldest of the LP_LEN samples
         lp_hist[a][lp_idx] = smp;                        // store the newest
         lp_sum[a] += smp;
-        uint16_t raw = (ma[a].count < 4) ? smp           // first 3 samples: filter not full yet
-                                         : (uint16_t)(lp_sum[a] / 4); // filtered sample (mean of last 4)
+        uint16_t raw = (ma[a].count < LP_LEN) ? smp      // first LP_LEN-1 samples: filter not full yet
+                                              : (uint16_t)(lp_sum[a] / LP_LEN); // filtered sample (mean of last LP_LEN)
         uint16_t avg = ma_update(&ma[a], raw);           // 1 s moving average = static level (gravity + offset)
         int32_t  dev = (int32_t)raw - (int32_t)avg;      // dynamic part = vibration
         rms_sumsq[a] += (uint32_t)(dev * dev);           // accumulate squares for the RMS
         g_ma[a] = avg;                                   // keep last average for other tasks
       }
-      lp_idx = (lp_idx + 1) % 4;                     // next slot of the low-pass filters
+      lp_idx = (lp_idx + 1) % LP_LEN;                // next slot of the low-pass filters
       rms_n++;                                       // one more sample in the RMS window
 
       if (rms_n >= RMS_WINDOW)                       // 100 samples = 1 s -> compute RMS
