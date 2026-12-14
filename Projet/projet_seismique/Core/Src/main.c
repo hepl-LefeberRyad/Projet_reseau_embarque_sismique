@@ -45,6 +45,30 @@ typedef struct
   uint16_t idx;                        // next write position in buf
   uint16_t count;                      // number of valid samples (< MA_WINDOW during warm-up)
 } MovAvg_t;
+
+// Date and time read from / written to the BQ32000 (binary values)
+typedef struct
+{
+  uint8_t sec, min, hour;                          // time (24 h)
+  uint8_t wday, day, month;                        // weekday 1-7, day 1-31, month 1-12
+  uint8_t year;                                    // 0-99 -> 2000 + year
+} RtcTime_t;
+
+// One local maximum stored in FRAM (packed: fixed byte layout)
+typedef struct __attribute__((packed))
+{
+  uint16_t  rms_mg;                                // RMS of one axis over 1 s (mg)
+  RtcTime_t t;                                     // RTC time of the measurement
+} FramTop_t;
+
+// Largest RMS norm of one network node stored in FRAM
+typedef struct __attribute__((packed))
+{
+  uint8_t   used;                                  // 1 = slot in use
+  char      id[24];                                // node id ("nucleo-xx")
+  uint32_t  max_mg;                                // largest RMS norm received (mg)
+  RtcTime_t t;                                     // RTC time when it was received
+} FramNode_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -64,7 +88,6 @@ typedef struct
 #define SIG_ADC       0x01                       // signal: DMA buffer full (ISR -> AcqTask)
 #define STOP_TIMEOUT  2000                       // max wait (ms) for tasks to stop cleanly
 
-#define SEUIL_ALERTE     50
 #define MAX_NOEUDS       14
 #define TIMEOUT_NOEUD_MS 95000
 #define PERIODE_SYNC_MS  60000
@@ -73,7 +96,33 @@ typedef struct
 #define MA_WINDOW     100                        // moving average length: 100 samples = 1 s at 100 Hz
 #define RMS_WINDOW    100                        // RMS computed on 100 samples = 1 s
 #define COUNTS_PER_G  409                        // ADXL335 ~330 mV/g, 12-bit ADC 3.3 V -> 0.806 mV/count
-#define QUAKE_THRESHOLD_MG 50                    // RMS above this (in mg) = shake detected (~3x rest noise after filtering)
+
+/* ---- Detection, 60 s window and collective alarm ---- */
+#define SEUIL_SECOUSSE_MG   100                  // single shake threshold on RMS norm N (mg): local detection + network status
+#define MAX_WINDOW_S        60                   // server sends the largest norm of the last 60 s
+#define DATA_FRESH_MS       (PERIODE_SYNC_MS + 10000) // node data / local detection older than this is ignored
+#define NTP_BOOT_TIMEOUT_MS 10000                // max wait for NTP at system start-up
+
+/* ---- FRAM memory map ---- */
+#define FRAM_MAGIC        0x53454953UL           // "SEIS": tables already created in the FRAM
+#define FRAM_MAGIC_ADDR   0x000000UL             // 4-byte signature
+#define FRAM_TOP_ADDR     0x000010UL             // 3 axes x 10 records (FramTop_t)
+#define FRAM_NODE_ADDR    0x000200UL             // MAX_NOEUDS records (FramNode_t)
+#define TOP_N             10                     // number of maxima kept per axis
+
+/* ---- External RTC BQ32000 (I2C1) ---- */
+#define BQ32000_ADDR      (0x68 << 1)              // 7-bit address 0x68, shifted for HAL (R/W bit added by HAL)
+#define BQ_REG_SECONDS    0x00                     // first time register (sec, min, hour, day, date, month, year)
+#define BQ_REG_TCH2       0x08                     // trickle charge switch register
+#define BQ_REG_CFG2       0x09                     // trickle charge config register
+#define RTC_SET_MANUAL    0                        // 1 = write RTC_MANUAL_TIME at start-up (test without network), then set back to 0
+
+/* ---- FRAM CY15B104Q (SPI3) ---- */
+#define FRAM_WREN         0x06                     // Write Enable opcode
+#define FRAM_WRITE        0x02                     // Write opcode
+#define FRAM_READ         0x03                     // Read opcode
+#define FRAM_SIZE         0x80000UL                // 512 KB (19-bit address)
+#define FRAM_TEST_ADDR    (FRAM_SIZE - 1)          // last byte used for the start-up self test
 
 
 /* USER CODE END PD */
@@ -87,7 +136,9 @@ typedef struct
 ADC_HandleTypeDef hadc1;
 DMA_HandleTypeDef hdma_adc1;
 
-RTC_HandleTypeDef hrtc;
+I2C_HandleTypeDef hi2c1;
+
+SPI_HandleTypeDef hspi3;
 
 TIM_HandleTypeDef htim2;
 
@@ -104,8 +155,11 @@ osThreadId acqTaskHandle;
 osThreadId serverTaskHandle;
 osThreadId clientTaskHandle;
 osThreadId listenTaskHandle;
+osThreadId rtcTaskHandle;
 osMessageQId messageQueueHandle;
 osMutexId noeudsMutexHandle;
+osMutexId framMutexHandle;
+osMutexId rtcMutexHandle;
 /* USER CODE BEGIN PV */
 typedef struct {
     uint8_t id;
@@ -114,7 +168,7 @@ typedef struct {
 
 extern struct netif gnetif;
 static struct udp_pcb *ntp_pcb;
-static bool is_synced = false;
+static volatile bool is_synced = false;     // set by ntp_receive(), read by the master task
 
 
 uint16_t adc_buffer[BUFFER_SIZE];      // DMA buffer, interleaved: X0 Y0 Z0 X1 Y1 Z1
@@ -137,6 +191,7 @@ typedef struct {
     int32_t   norme_rms;
     bool      alerte;
     char      timestamp[24];
+    uint32_t  data_ms;                   // time of the last data message from this node
 } Noeud_t;
 
 static Noeud_t noeuds[MAX_NOEUDS];
@@ -162,6 +217,22 @@ static uint16_t lp_hist[NB_CHANNELS][4];   // last 4 raw samples per axis
 static uint32_t lp_sum[NB_CHANNELS];       // running sum of these 4 samples
 static uint8_t  lp_idx = 0;                // circular index (shared by the 3 axes)
 volatile uint32_t g_rms_norm_mg = 0;    // RMS norm sqrt(X2+Y2+Z2) of the last second (mg), sent to publier_rms()
+
+// External RTC state (written by rtcTask, read through lire_timestamp())
+static RtcTime_t g_rtc;                  // last time read from the BQ32000
+static volatile uint8_t  g_rtc_ok = 0;   // 1 = g_rtc holds a valid reading
+static volatile uint32_t ntp_epoch = 0;  // Unix time received by NTP, 0 = nothing to write
+
+// FRAM tables copied in RAM (the FRAM is written only when a value changes)
+static FramTop_t  top_rms[NB_CHANNELS][TOP_N];   // 10 largest RMS per axis (written only by AcqTask)
+static FramNode_t fram_noeuds[MAX_NOEUDS];       // largest norm per node (protected by noeudsMutex)
+static volatile uint8_t g_fram_ready = 0;        // 1 = tables loaded, updates allowed
+
+// 60 s window of the norm and collective alarm
+static uint16_t norm_hist[MAX_WINDOW_S];         // norm of each of the last 60 s (mg)
+static uint8_t  norm_idx = 0;                    // next slot in norm_hist
+static volatile uint32_t g_last_quake_ms = 0;    // time of the last local detection (0 = none)
+static volatile uint8_t  g_alarm = 0;            // 1 = collective alarm active (LD3 on)
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -170,9 +241,10 @@ static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
 static void MX_USART3_UART_Init(void);
 static void MX_USB_OTG_FS_PCD_Init(void);
-static void MX_RTC_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_TIM2_Init(void);
+static void MX_I2C1_Init(void);
+static void MX_SPI3_Init(void);
 void StartdefaultTask(void const * argument);
 void loMessageTaskStart(void const * argument);
 void StartheartBeatTask(void const * argument);
@@ -182,9 +254,11 @@ void AcqTask(void const * argument);
 void StartServerTask(void const * argument);
 void StartClientTask(void const * argument);
 void StartListenTask(void const * argument);
+void StartRtcTask(void const * argument);
 
 /* USER CODE BEGIN PFP */
 static void park_if_stopped(volatile uint8_t *parked);
+static uint32_t maintenant_ms(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -215,28 +289,9 @@ void ntp_receive(void *arg, struct udp_pcb *pcb, struct pbuf *p,
                  const ip_addr_t *addr, u16_t port) {
     if (p->len >= 48) {
         uint32_t timestamp;
-        memcpy(&timestamp, (uint8_t *)p->payload + 40, 4);
-        timestamp = ntohl(timestamp) - NTP_TIMESTAMP_DELTA;
-
-        time_t rawtime = timestamp;
-        struct tm *timeinfo = gmtime(&rawtime);
-
-        RTC_TimeTypeDef sTime = {0};
-        RTC_DateTypeDef sDate = {0};
-
-        sTime.Hours   = timeinfo->tm_hour;
-        sTime.Minutes = timeinfo->tm_min;
-        sTime.Seconds = timeinfo->tm_sec;
-
-        sDate.Year    = timeinfo->tm_year - 100;   /* STM32: année depuis 2000 */
-        sDate.Month   = timeinfo->tm_mon + 1;
-        sDate.Date    = timeinfo->tm_mday;
-        sDate.WeekDay = timeinfo->tm_wday + 1;
-
-        HAL_RTC_SetTime(&hrtc, &sTime, RTC_FORMAT_BIN);
-        HAL_RTC_SetDate(&hrtc, &sDate, RTC_FORMAT_BIN);
-
-        is_synced = true;
+        memcpy(&timestamp, (uint8_t *)p->payload + 40, 4);   // transmit timestamp (seconds since 1900)
+        ntp_epoch = ntohl(timestamp) - NTP_TIMESTAMP_DELTA;  // Unix time, written to the BQ32000 by rtcTask
+        is_synced = true;                                     // stop NTP requests
     }
     pbuf_free(p);
     udp_remove(pcb);
@@ -268,7 +323,10 @@ void sync_rtc_with_ntp(void) {
                 log_message("Failed to sync. time!\r\n");
             }
         } else {
-            log_message("Failed to resolve NTP_SERVER name (%d)!\r\n", err);
+            static err_t last_err = ERR_OK;          // print the DNS status only when it changes
+            if (err != last_err)
+                log_message("[NTP] Failed to resolve NTP_SERVER name (%d)!\r\n", err);
+            last_err = err;
         }
     }
     else {
@@ -276,18 +334,274 @@ void sync_rtc_with_ntp(void) {
     }
 }
 
-/* Lit la RTC */
+/* Lit l'heure de la RTC externe (copie mise a jour par rtcTask) */
 static void lire_timestamp(char *buf, int taille)
 {
-    RTC_TimeTypeDef t;
-    RTC_DateTypeDef d;
-    HAL_RTC_GetTime(&hrtc, &t, RTC_FORMAT_BIN);
-    HAL_RTC_GetDate(&hrtc, &d, RTC_FORMAT_BIN);
+    RtcTime_t t;
+    osMutexWait(rtcMutexHandle, osWaitForever);      // copy the last value read by rtcTask
+    t = g_rtc;
+    osMutexRelease(rtcMutexHandle);
+
     snprintf(buf, taille, "%04d-%02d-%02dT%02d:%02d:%02dZ",
-             2000 + d.Year, d.Month, d.Date, t.Hours, t.Minutes, t.Seconds);
+             2000 + t.year, t.month, t.day, t.hour, t.min, t.sec);
 }
 
+/* ------------------- BQ32000 driver (I2C1) ------------------- */
+static uint8_t bcd2bin(uint8_t v) { return (v >> 4) * 10 + (v & 0x0F); }  // BCD -> binary
+static uint8_t bin2bcd(uint8_t v) { return ((v / 10) << 4) | (v % 10); }  // binary -> BCD
 
+// Write one register
+static HAL_StatusTypeDef bq32000_write_reg(uint8_t reg, uint8_t val)
+{
+  return HAL_I2C_Mem_Write(&hi2c1, BQ32000_ADDR, reg, I2C_MEMADD_SIZE_8BIT, &val, 1, 100);
+}
+
+// Read the 7 time registers in one frame: START, addr W, 0x00, repeated START, addr R, 7 bytes, NACK, STOP
+static HAL_StatusTypeDef bq32000_read_time(RtcTime_t *t)
+{
+  uint8_t r[7];
+  HAL_StatusTypeDef st = HAL_I2C_Mem_Read(&hi2c1, BQ32000_ADDR, BQ_REG_SECONDS,
+                                          I2C_MEMADD_SIZE_8BIT, r, 7, 100);
+  if (st != HAL_OK) return st;
+
+  t->sec   = bcd2bin(r[0] & 0x7F);                 // bit 7 = STOP, masked
+  t->min   = bcd2bin(r[1] & 0x7F);                 // bit 7 = OF (oscillator fail), masked
+  t->hour  = bcd2bin(r[2] & 0x3F);                 // bits 7/6 = CENT_EN / CENT, masked
+  t->wday  = r[3] & 0x07;                          // day of week 1-7
+  t->day   = bcd2bin(r[4] & 0x3F);
+  t->month = bcd2bin(r[5] & 0x1F);
+  t->year  = bcd2bin(r[6]);
+  return HAL_OK;
+}
+
+// Write the 7 time registers in one frame (auto-increment from 0x00)
+static HAL_StatusTypeDef bq32000_set_time(const RtcTime_t *t)
+{
+  uint8_t r[7];
+  r[0] = bin2bcd(t->sec);                          // STOP = 0 -> oscillator running
+  r[1] = bin2bcd(t->min);                          // OF = 0 -> clear oscillator fail flag
+  r[2] = bin2bcd(t->hour);                         // 24 h format, century bits = 0
+  r[3] = t->wday;
+  r[4] = bin2bcd(t->day);
+  r[5] = bin2bcd(t->month);
+  r[6] = bin2bcd(t->year);
+  return HAL_I2C_Mem_Write(&hi2c1, BQ32000_ADDR, BQ_REG_SECONDS,
+                           I2C_MEMADD_SIZE_8BIT, r, 7, 100);
+}
+
+// Start-up: check presence, enable backup supercap charger (as in the report)
+static HAL_StatusTypeDef bq32000_init(void)
+{
+  if (HAL_I2C_IsDeviceReady(&hi2c1, BQ32000_ADDR, 3, 100) != HAL_OK)
+    return HAL_ERROR;                              // no ACK: check wiring / pull-ups / 3.3 V
+
+  bq32000_write_reg(BQ_REG_TCH2, 0x20);            // TCH2 = 1: close trickle charge switch
+  bq32000_write_reg(BQ_REG_CFG2, 0x45);            // TCHE = 0101 (charger on), TCFE = 1 (bypass diode)
+
+  uint8_t sec = 0;
+  HAL_I2C_Mem_Read(&hi2c1, BQ32000_ADDR, BQ_REG_SECONDS, I2C_MEMADD_SIZE_8BIT, &sec, 1, 100);
+  if (sec & 0x80)                                  // STOP bit set: oscillator halted
+    bq32000_write_reg(BQ_REG_SECONDS, sec & 0x7F); // restart it, keep seconds value
+  return HAL_OK;
+}
+
+/* ------------------- CY15B104Q driver (SPI3) ------------------- */
+static inline void fram_select(void)   { HAL_GPIO_WritePin(FRAM_CS_GPIO_Port, FRAM_CS_Pin, GPIO_PIN_RESET); } // CS low
+static inline void fram_deselect(void) { HAL_GPIO_WritePin(FRAM_CS_GPIO_Port, FRAM_CS_Pin, GPIO_PIN_SET);   } // CS high
+
+// Write len bytes from addr (sequential write: address auto-increments inside one CS frame)
+HAL_StatusTypeDef fram_write(uint32_t addr, const uint8_t *data, uint16_t len)
+{
+  uint8_t wren   = FRAM_WREN;
+  uint8_t cmd[4] = { FRAM_WRITE,
+                     (uint8_t)((addr >> 16) & 0x07),   // address bits 18-16 (19-bit address)
+                     (uint8_t)(addr >> 8),             // address bits 15-8
+                     (uint8_t) addr };                 // address bits 7-0
+  HAL_StatusTypeDef st;
+
+  osMutexWait(framMutexHandle, osWaitForever);     // one task at a time on SPI3
+
+  fram_select();                                   // frame 1: WREN (sets WEL)
+  st = HAL_SPI_Transmit(&hspi3, &wren, 1, 100);
+  fram_deselect();                                 // CS high latches WEL
+
+  if (st == HAL_OK)
+  {
+    fram_select();                                 // frame 2: WRITE + address + data
+    st = HAL_SPI_Transmit(&hspi3, cmd, 4, 100);
+    if (st == HAL_OK)
+      st = HAL_SPI_Transmit(&hspi3, (uint8_t *)data, len, 100);
+    fram_deselect();                               // CS high commits the write, WEL cleared
+  }
+
+  osMutexRelease(framMutexHandle);
+  return st;
+}
+
+// Read len bytes from addr (sequential read in one CS frame)
+HAL_StatusTypeDef fram_read(uint32_t addr, uint8_t *data, uint16_t len)
+{
+  uint8_t cmd[4] = { FRAM_READ,
+                     (uint8_t)((addr >> 16) & 0x07),
+                     (uint8_t)(addr >> 8),
+                     (uint8_t) addr };
+  HAL_StatusTypeDef st;
+
+  osMutexWait(framMutexHandle, osWaitForever);
+
+  fram_select();                                   // single frame: READ + address, then clock in data
+  st = HAL_SPI_Transmit(&hspi3, cmd, 4, 100);
+  if (st == HAL_OK)
+    st = HAL_SPI_Receive(&hspi3, data, len, 100);  // FRAM drives MISO while we clock
+  fram_deselect();
+
+  osMutexRelease(framMutexHandle);
+  return st;
+}
+
+// Self test: write a byte, read it back, restore it (same idea as exercise 4.2.1 of the report)
+static bool fram_selftest(void)
+{
+  uint8_t old = 0, tx = 0xA5, rx = 0;
+  if (fram_read(FRAM_TEST_ADDR, &old, 1) != HAL_OK) return false;  // save the byte we overwrite
+  fram_write(FRAM_TEST_ADDR, &tx, 1);
+  fram_read(FRAM_TEST_ADDR, &rx, 1);
+  fram_write(FRAM_TEST_ADDR, &old, 1);             // restore it
+  return rx == tx;
+}
+
+/* ------------------- FRAM tables: top 10 per axis + max per node ------------------- */
+// Copy of the current RTC time (updated by rtcTask)
+static RtcTime_t rtc_now(void)
+{
+  RtcTime_t t;
+  osMutexWait(rtcMutexHandle, osWaitForever);
+  t = g_rtc;
+  osMutexRelease(rtcMutexHandle);
+  return t;
+}
+
+// Format a RtcTime_t like the JSON timestamps (ISO 8601, UTC)
+static void format_ts(const RtcTime_t *t, char *buf, int taille)
+{
+  snprintf(buf, taille, "%04d-%02d-%02dT%02d:%02d:%02dZ",
+           2000 + t->year, t->month, t->day, t->hour, t->min, t->sec);
+}
+
+// Print the FRAM content on the UART (proof that it survives a power-off)
+static void fram_afficher(void)
+{
+  const char axe[NB_CHANNELS] = {'X', 'Y', 'Z'};
+  char ts[24];
+
+  for (int a = 0; a < NB_CHANNELS; a++)
+  {
+    uint16_t v[TOP_N];
+    int best = 0;
+    for (int k = 0; k < TOP_N; k++)
+    {
+      v[k] = top_rms[a][k].rms_mg;
+      if (v[k] > v[best]) best = k;                // record holding the largest value
+    }
+    for (int i = 0; i < TOP_N - 1; i++)            // sort for display (largest first)
+      for (int j = i + 1; j < TOP_N; j++)
+        if (v[j] > v[i]) { uint16_t tmp = v[i]; v[i] = v[j]; v[j] = tmp; }
+
+    format_ts(&top_rms[a][best].t, ts, sizeof(ts));
+    log_message("[FRAM] top10 %c: %u %u %u %u %u %u %u %u %u %u mg (max %s)\r\n",
+                axe[a], v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], ts);
+    osDelay(250);                                  // let the UART task empty the queue
+  }
+
+  for (int i = 0; i < MAX_NOEUDS; i++)
+  {
+    if (!fram_noeuds[i].used) continue;
+    format_ts(&fram_noeuds[i].t, ts, sizeof(ts));
+    log_message("[FRAM] noeud %s : max %lu mg (%s)\r\n",
+                fram_noeuds[i].id, (unsigned long)fram_noeuds[i].max_mg, ts);
+    osDelay(250);
+  }
+}
+
+// Start-up: reload the tables, or create them the first time the FRAM is used
+static void fram_tables_init(void)
+{
+  uint32_t magic = 0;
+  fram_read(FRAM_MAGIC_ADDR, (uint8_t *)&magic, sizeof(magic));
+
+  if (magic != FRAM_MAGIC)                         // blank FRAM: write empty tables + signature
+  {
+    memset(top_rms, 0, sizeof(top_rms));
+    memset(fram_noeuds, 0, sizeof(fram_noeuds));
+    fram_write(FRAM_TOP_ADDR,  (const uint8_t *)top_rms,     sizeof(top_rms));
+    fram_write(FRAM_NODE_ADDR, (const uint8_t *)fram_noeuds, sizeof(fram_noeuds));
+    magic = FRAM_MAGIC;
+    fram_write(FRAM_MAGIC_ADDR, (const uint8_t *)&magic, sizeof(magic));
+    log_message("[FRAM] first use: tables created\r\n");
+  }
+  else                                             // tables kept across power-off: reload them
+  {
+    fram_read(FRAM_TOP_ADDR,  (uint8_t *)top_rms,     sizeof(top_rms));
+    fram_read(FRAM_NODE_ADDR, (uint8_t *)fram_noeuds, sizeof(fram_noeuds));
+    log_message("[FRAM] tables loaded:\r\n");
+    fram_afficher();
+  }
+  g_fram_ready = 1;                                // AcqTask / client / server may update now
+}
+
+// AcqTask: keep the 10 largest RMS of axis a, write only the replaced record to FRAM
+static void fram_top_maj(int a, uint16_t v, const RtcTime_t *t)
+{
+  int kmin = 0;
+  for (int k = 1; k < TOP_N; k++)                  // smallest value of the current top 10
+    if (top_rms[a][k].rms_mg < top_rms[a][kmin].rms_mg) kmin = k;
+
+  if (v <= top_rms[a][kmin].rms_mg) return;        // not a new top-10 value
+
+  top_rms[a][kmin].rms_mg = v;                     // replace the smallest one
+  top_rms[a][kmin].t      = *t;
+  uint32_t addr = FRAM_TOP_ADDR + (uint32_t)(a * TOP_N + kmin) * sizeof(FramTop_t);
+  fram_write(addr, (const uint8_t *)&top_rms[a][kmin], sizeof(FramTop_t));
+}
+
+// Keep the largest norm of a node and write it to FRAM when exceeded
+// (call with noeudsMutex taken: fram_noeuds is shared by AcqTask, client and server)
+static void fram_noeud_maj(const char *id, int32_t norme)
+{
+  if (!g_fram_ready || norme <= 0 || id[0] == '\0' || strcmp(id, "?") == 0) return;
+
+  int slot = -1, libre = -1;
+  for (int i = 0; i < MAX_NOEUDS; i++)
+  {
+    if (fram_noeuds[i].used)
+    {
+      if (strncmp(fram_noeuds[i].id, id, sizeof(fram_noeuds[i].id)) == 0) { slot = i; break; }
+    }
+    else if (libre < 0)
+    {
+      libre = i;                                   // first free slot
+    }
+  }
+
+  if (slot < 0)                                    // first data from this node
+  {
+    if (libre < 0) return;                         // table full
+    slot = libre;
+    memset(&fram_noeuds[slot], 0, sizeof(FramNode_t));
+    fram_noeuds[slot].used = 1;
+    strncpy(fram_noeuds[slot].id, id, sizeof(fram_noeuds[slot].id) - 1);
+  }
+
+  if ((uint32_t)norme <= fram_noeuds[slot].max_mg) return;   // not a new maximum
+
+  fram_noeuds[slot].max_mg = (uint32_t)norme;
+  fram_noeuds[slot].t      = rtc_now();
+  fram_write(FRAM_NODE_ADDR + (uint32_t)slot * sizeof(FramNode_t),
+             (const uint8_t *)&fram_noeuds[slot], sizeof(FramNode_t));
+
+  if (norme > SEUIL_SECOUSSE_MG)                   // log only real shakes, not the noise
+    log_message("[FRAM] nouveau max %s : %ld mg\r\n", id, (long)norme);
+}
 
 // DMA has filled the 30-element buffer (every 100 ms): wake up the acquisition task
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
@@ -395,7 +709,7 @@ static int construire_message_data(char *json, int taille)
     norme = rms_local;
     osMutexRelease(noeudsMutexHandle);
 
-    bool alerte = norme > SEUIL_ALERTE;
+    bool alerte = norme > SEUIL_SECOUSSE_MG;      // same criterion as the local detection
     lire_timestamp(ts, sizeof(ts));
 
     int n = snprintf(json, taille,
@@ -404,6 +718,51 @@ static int construire_message_data(char *json, int taille)
         NODE_ID, ts, (long)norme, alerte ? "alerte" : "normal");
     if (n >= taille) n = taille - 1;
     return n;
+}
+
+/* Collective validation, called by the client after each 60 s synchronisation:
+ * shake validated if this node detected one recently AND every active node sent
+ * fresh data in alert. Alarm = red LED LD3 + time-stamped UART message. */
+static void analyser_secousse_collective(void)
+{
+  uint32_t now = maintenant_ms();
+  int actifs = 0, en_alerte = 0;
+
+  osMutexWait(noeudsMutexHandle, osWaitForever);
+  for (int i = 0; i < MAX_NOEUDS; i++)
+  {
+    if (!noeuds[i].actif) continue;
+    actifs++;
+    bool frais = noeuds[i].a_des_donnees && (now - noeuds[i].data_ms < DATA_FRESH_MS);
+    if (frais && (noeuds[i].alerte || noeuds[i].norme_rms > SEUIL_SECOUSSE_MG))
+      en_alerte++;                                 // this node confirms a shake
+  }
+  osMutexRelease(noeudsMutexHandle);
+
+  bool local  = (g_last_quake_ms != 0) && (now - g_last_quake_ms < DATA_FRESH_MS);
+  bool valide = local && (actifs > 0) && (en_alerte == actifs);
+  char ts[24];
+
+  if (valide)
+  {
+    HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);   // red LED = alarm
+    g_alarm = 1;
+    lire_timestamp(ts, sizeof(ts));
+    log_message("[ALERTE] Secousse collective validee (local + %d/%d noeuds) %s\r\n",
+                en_alerte, actifs, ts);
+  }
+  else
+  {
+    if (g_alarm)                                   // alarm kept one sync period, then off
+    {
+      HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_RESET);
+      g_alarm = 0;
+      log_message("[ALERTE] Fin de l'alarme\r\n");
+    }
+    if (local)
+      log_message("[ALERTE] Secousse locale non confirmee (%d/%d noeuds en alerte)\r\n",
+                  en_alerte, actifs);
+  }
 }
 
 /* ------------------- Seismic processing helpers ------------------- */
@@ -457,6 +816,9 @@ static void dsp_reset(void)
   memset(lp_hist, 0, sizeof(lp_hist));               // empty low-pass filters
   memset(lp_sum, 0, sizeof(lp_sum));
   lp_idx = 0;
+  memset(norm_hist, 0, sizeof(norm_hist));           // empty 60 s window
+  norm_idx = 0;
+  g_last_quake_ms = 0;                               // no local detection yet
   publier_rms(0);                                    // server sends 0 until the first valid second
   win_t0   = osKernelSysTick();                      // start time of the first window
   win_dma0 = g_dma_count;                            // DMA count at the start of the window
@@ -495,9 +857,10 @@ int main(void)
   MX_DMA_Init();
   MX_USART3_UART_Init();
   MX_USB_OTG_FS_PCD_Init();
-  MX_RTC_Init();
   MX_ADC1_Init();
   MX_TIM2_Init();
+  MX_I2C1_Init();
+  MX_SPI3_Init();
   /* USER CODE BEGIN 2 */
 
   // (needed for circular DMA; CubeMX currently generates DISABLE / SINGLE_CONV)
@@ -515,6 +878,14 @@ int main(void)
   /* definition and creation of noeudsMutex */
   osMutexDef(noeudsMutex);
   noeudsMutexHandle = osMutexCreate(osMutex(noeudsMutex));
+
+  /* definition and creation of framMutex */
+  osMutexDef(framMutex);
+  framMutexHandle = osMutexCreate(osMutex(framMutex));
+
+  /* definition and creation of rtcMutex */
+  osMutexDef(rtcMutex);
+  rtcMutexHandle = osMutexCreate(osMutex(rtcMutex));
 
   /* USER CODE BEGIN RTOS_MUTEX */
   /* add mutexes, ... */
@@ -576,6 +947,10 @@ int main(void)
   osThreadDef(listenTask, StartListenTask, osPriorityBelowNormal, 0, 1024);
   listenTaskHandle = osThreadCreate(osThread(listenTask), NULL);
 
+  /* definition and creation of rtcTask */
+  osThreadDef(rtcTask, StartRtcTask, osPriorityBelowNormal, 0, 512);
+  rtcTaskHandle = osThreadCreate(osThread(rtcTask), NULL);
+
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
 
@@ -620,9 +995,8 @@ void SystemClock_Config(void)
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
   */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_LSI|RCC_OSCILLATORTYPE_HSE;
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
   RCC_OscInitStruct.HSEState = RCC_HSE_BYPASS;
-  RCC_OscInitStruct.LSIState = RCC_LSI_ON;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
   RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
   RCC_OscInitStruct.PLL.PLLM = 4;
@@ -728,65 +1102,90 @@ static void MX_ADC1_Init(void)
 }
 
 /**
-  * @brief RTC Initialization Function
+  * @brief I2C1 Initialization Function
   * @param None
   * @retval None
   */
-static void MX_RTC_Init(void)
+static void MX_I2C1_Init(void)
 {
 
-  /* USER CODE BEGIN RTC_Init 0 */
+  /* USER CODE BEGIN I2C1_Init 0 */
 
-  /* USER CODE END RTC_Init 0 */
+  /* USER CODE END I2C1_Init 0 */
 
-  RTC_TimeTypeDef sTime = {0};
-  RTC_DateTypeDef sDate = {0};
+  /* USER CODE BEGIN I2C1_Init 1 */
 
-  /* USER CODE BEGIN RTC_Init 1 */
+  /* USER CODE END I2C1_Init 1 */
+  hi2c1.Instance = I2C1;
+  hi2c1.Init.Timing = 0x20303E5D;
+  hi2c1.Init.OwnAddress1 = 0;
+  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+  hi2c1.Init.OwnAddress2 = 0;
+  hi2c1.Init.OwnAddress2Masks = I2C_OA2_NOMASK;
+  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
+  {
+    Error_Handler();
+  }
 
-  /* USER CODE END RTC_Init 1 */
-
-  /** Initialize RTC Only
+  /** Configure Analogue filter
   */
-  hrtc.Instance = RTC;
-  hrtc.Init.HourFormat = RTC_HOURFORMAT_24;
-  hrtc.Init.AsynchPrediv = 127;
-  hrtc.Init.SynchPrediv = 255;
-  hrtc.Init.OutPut = RTC_OUTPUT_DISABLE;
-  hrtc.Init.OutPutPolarity = RTC_OUTPUT_POLARITY_HIGH;
-  hrtc.Init.OutPutType = RTC_OUTPUT_TYPE_OPENDRAIN;
-  if (HAL_RTC_Init(&hrtc) != HAL_OK)
+  if (HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE) != HAL_OK)
   {
     Error_Handler();
   }
 
-  /* USER CODE BEGIN Check_RTC_BKUP */
-
-  /* USER CODE END Check_RTC_BKUP */
-
-  /** Initialize RTC and set the Time and Date
+  /** Configure Digital filter
   */
-  sTime.Hours = 0x0;
-  sTime.Minutes = 0x0;
-  sTime.Seconds = 0x0;
-  sTime.DayLightSaving = RTC_DAYLIGHTSAVING_NONE;
-  sTime.StoreOperation = RTC_STOREOPERATION_RESET;
-  if (HAL_RTC_SetTime(&hrtc, &sTime, RTC_FORMAT_BCD) != HAL_OK)
+  if (HAL_I2CEx_ConfigDigitalFilter(&hi2c1, 0) != HAL_OK)
   {
     Error_Handler();
   }
-  sDate.WeekDay = RTC_WEEKDAY_MONDAY;
-  sDate.Month = RTC_MONTH_JANUARY;
-  sDate.Date = 0x1;
-  sDate.Year = 0x0;
+  /* USER CODE BEGIN I2C1_Init 2 */
 
-  if (HAL_RTC_SetDate(&hrtc, &sDate, RTC_FORMAT_BCD) != HAL_OK)
+  /* USER CODE END I2C1_Init 2 */
+
+}
+
+/**
+  * @brief SPI3 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_SPI3_Init(void)
+{
+
+  /* USER CODE BEGIN SPI3_Init 0 */
+
+  /* USER CODE END SPI3_Init 0 */
+
+  /* USER CODE BEGIN SPI3_Init 1 */
+
+  /* USER CODE END SPI3_Init 1 */
+  /* SPI3 parameter configuration*/
+  hspi3.Instance = SPI3;
+  hspi3.Init.Mode = SPI_MODE_MASTER;
+  hspi3.Init.Direction = SPI_DIRECTION_2LINES;
+  hspi3.Init.DataSize = SPI_DATASIZE_8BIT;
+  hspi3.Init.CLKPolarity = SPI_POLARITY_LOW;
+  hspi3.Init.CLKPhase = SPI_PHASE_1EDGE;
+  hspi3.Init.NSS = SPI_NSS_SOFT;
+  hspi3.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_8;
+  hspi3.Init.FirstBit = SPI_FIRSTBIT_MSB;
+  hspi3.Init.TIMode = SPI_TIMODE_DISABLE;
+  hspi3.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+  hspi3.Init.CRCPolynomial = 7;
+  hspi3.Init.CRCLength = SPI_CRC_LENGTH_DATASIZE;
+  hspi3.Init.NSSPMode = SPI_NSS_PULSE_DISABLE;
+  if (HAL_SPI_Init(&hspi3) != HAL_OK)
   {
     Error_Handler();
   }
-  /* USER CODE BEGIN RTC_Init 2 */
+  /* USER CODE BEGIN SPI3_Init 2 */
 
-  /* USER CODE END RTC_Init 2 */
+  /* USER CODE END SPI3_Init 2 */
 
 }
 
@@ -947,6 +1346,9 @@ static void MX_GPIO_Init(void)
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(USB_PowerSwitchOn_GPIO_Port, USB_PowerSwitchOn_Pin, GPIO_PIN_RESET);
 
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(FRAM_CS_GPIO_Port, FRAM_CS_Pin, GPIO_PIN_SET);
+
   /*Configure GPIO pin : USER_Btn_Pin */
   GPIO_InitStruct.Pin = USER_Btn_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
@@ -972,6 +1374,13 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(USB_OverCurrent_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : FRAM_CS_Pin */
+  GPIO_InitStruct.Pin = FRAM_CS_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+  HAL_GPIO_Init(FRAM_CS_GPIO_Port, &GPIO_InitStruct);
 
   /* EXTI interrupt init*/
   HAL_NVIC_SetPriority(EXTI15_10_IRQn, 5, 0);
@@ -1136,7 +1545,17 @@ void MasterTask(void const * argument)
   {
     osDelay(10);
   }
-  osDelay(100);                                      // let defaultTask reach its osDelay(1000) loop
+  // NTP synchronisation at system start-up: defaultTask keeps trying until synced or timeout
+  log_message("[NTP] synchronisation au demarrage...\r\n");
+  uint32_t t_ntp = osKernelSysTick();
+  while (!is_synced && (osKernelSysTick() - t_ntp < NTP_BOOT_TIMEOUT_MS))
+  {
+    osDelay(100);
+  }
+  if (is_synced)
+    log_message("[NTP] heure synchronisee\r\n");
+  else
+    log_message("[NTP] pas de reponse: nouvel essai apres START\r\n");
   osThreadSuspend(defaultTaskHandle);                // no NTP / DNS attempts while stopped
 
   log_message("\r\n[MASTER] ready - press USER button to start\r\n");
@@ -1163,6 +1582,8 @@ void MasterTask(void const * argument)
       osThreadSuspend(heartBeatTaskHandle);
       osThreadSuspend(broadcastTaskHandle);
       HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, GPIO_PIN_RESET); // green LED off while stopped
+      HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_RESET); // alarm off while stopped
+      g_alarm = 0;
 
       g_run = 0;                                     // ask AcqTask to stop at a safe point
       HAL_TIM_Base_Stop(&htim2);                     // no more ADC triggers
@@ -1255,9 +1676,25 @@ void AcqTask(void const * argument)
                     + (uint64_t)g_rms_mg[2] * g_rms_mg[2];
         g_rms_norm_mg = isqrt64(n2);                 // global vibration amplitude (mg)
 
-        // Hand the value to the network part (server -> "Norme RMS", alert above SEUIL_ALERTE)
-        // First second after START: moving average not settled yet -> publish 0
-        publier_rms(warmup ? 0 : (int32_t)g_rms_norm_mg);
+        // 60 s window: the server sends the largest norm of the last minute
+        // (first second after START: moving average not settled yet -> 0)
+        norm_hist[norm_idx] = warmup ? 0 : (uint16_t)g_rms_norm_mg;
+        norm_idx = (norm_idx + 1) % MAX_WINDOW_S;
+        uint16_t max60 = 0;
+        for (int k = 0; k < MAX_WINDOW_S; k++)
+          if (norm_hist[k] > max60) max60 = norm_hist[k];
+        publier_rms((int32_t)max60);
+
+        // FRAM: 10 largest RMS per axis + largest norm of this node
+        if (!warmup && g_fram_ready)
+        {
+          RtcTime_t t = rtc_now();
+          for (int a = 0; a < NB_CHANNELS; a++)
+            fram_top_maj(a, g_rms_mg[a], &t);
+          osMutexWait(noeudsMutexHandle, osWaitForever);
+          fram_noeud_maj(NODE_ID, (int32_t)g_rms_norm_mg);
+          osMutexRelease(noeudsMutexHandle);
+        }
 
         // One line per second: moving average (counts) + RMS amplitude (mg)
         // Timing check: time and DMA buffers needed for these 100 samples
@@ -1277,12 +1714,13 @@ void AcqTask(void const * argument)
         {
           warmup = 0;                                // detection enabled from now on
         }
-        else if (max_mg > QUAKE_THRESHOLD_MG)        // ---- shake in progress ----
+        else if (g_rms_norm_mg > SEUIL_SECOUSSE_MG)  // ---- shake in progress (norm N) ----
         {
           if (!g_quake)                              // print only when the shake starts
-            log_message("[SEISME] Secousse ! amplitude max = %u mg (axe %c)\r\n",
-                        max_mg, axis_name[max_axis]);
+            log_message("[SEISME] Secousse ! N = %lu mg, axe max %c = %u mg\r\n",
+                        (unsigned long)g_rms_norm_mg, axis_name[max_axis], max_mg);
           g_quake = 1;
+          g_last_quake_ms = maintenant_ms();         // used by the collective validation
         }
         else if (g_quake)                            // ---- shake just ended ----
         {
@@ -1324,19 +1762,13 @@ void StartServerTask(void const * argument)
         data[len] = '\0';
         netbuf_delete(buf);
 
-        char type[16] = "", id[24] = "?";
-        json_texte(data, "type", type, sizeof(type));
+        char id[24] = "?";
         json_texte(data, "id", id, sizeof(id));
 
-        if (strcmp(type, "request") == 0) {
-          char reponse[256];
-          int n = construire_message_data(reponse, sizeof(reponse));
-          netconn_write(newconn, reponse, n, NETCONN_COPY);
-          log_message("[SERVER] Requete de %s -> donnees envoyees\r\n", id);
-        }
-        else {
-          log_message("[SERVER] Message inconnu : %s\r\n", data);
-        }
+        char reponse[256];
+        int n = construire_message_data(reponse, sizeof(reponse));
+        netconn_write(newconn, reponse, n, NETCONN_COPY);
+        log_message("[SERVER] Requete de %s -> donnees envoyees\r\n", id);
       }
       else {
         log_message("[SERVER] No reception.\r\n");
@@ -1382,6 +1814,7 @@ void StartClientTask(void const * argument)
 
     if (nb == 0) {
       log_message("[CLIENT] Aucun noeud detecte\r\n");
+      analyser_secousse_collective();              // no node: alarm cannot be validated
       continue;
     }
 
@@ -1423,7 +1856,9 @@ void StartClientTask(void const * argument)
             nd->norme_rms = norme;
             nd->alerte = (strcmp(status, "alerte") == 0);
             strcpy(nd->timestamp, ts);
+            nd->data_ms = maintenant_ms();           // fresh data for the collective validation
           }
+          fram_noeud_maj(ids[i], norme);             // largest norm of this node in FRAM
           osMutexRelease(noeudsMutexHandle);
 
           log_message("[CLIENT] %s : Norme RMS=%ld %s\r\n", ids[i], (long)norme, status);
@@ -1438,6 +1873,8 @@ void StartClientTask(void const * argument)
       netconn_close(conn);
       netconn_delete(conn);
     }
+
+    analyser_secousse_collective();                // all nodes polled: validate a collective shake
   }
   /* USER CODE END StartClientTask */
 }
@@ -1498,6 +1935,75 @@ void StartListenTask(void const * argument)
     osMutexRelease(noeudsMutexHandle);
   }
   /* USER CODE END StartListenTask */
+}
+
+/* USER CODE BEGIN Header_StartRtcTask */
+/**
+* @brief Function implementing the rtcTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartRtcTask */
+void StartRtcTask(void const * argument)
+{
+  /* USER CODE BEGIN StartRtcTask */
+  osDelay(1100);                                   // BQ32000 registers valid ~1 s after power-up
+
+  if (bq32000_init() == HAL_OK)
+    log_message("[RTC] BQ32000 detected\r\n");
+  else
+    log_message("[RTC] BQ32000 not responding (I2C)\r\n");
+
+#if RTC_SET_MANUAL
+  RtcTime_t init = { 0, 45, 19,                    // sec, min, hour (UTC)
+                     7, 12, 12, 26 };              // weekday (Sat = 7), day, month, year (2026)
+  bq32000_set_time(&init);                         // one-shot manual setting (test without network)
+  log_message("[RTC] time set manually\r\n");
+#endif
+
+  if (fram_selftest())
+  {
+    log_message("[FRAM] self test OK\r\n");
+    fram_tables_init();                            // reload (or create) top 10 + node maxima
+  }
+  else
+  {
+    log_message("[FRAM] self test FAILED (SPI): no FRAM storage\r\n");
+  }
+
+  for (;;)
+  {
+    if (ntp_epoch != 0)                            // new NTP time available
+    {
+      time_t raw = ntp_epoch;
+      struct tm *tm = gmtime(&raw);                // UTC broken-down time
+      RtcTime_t nt = { tm->tm_sec, tm->tm_min, tm->tm_hour,
+                       tm->tm_wday + 1, tm->tm_mday, tm->tm_mon + 1,
+                       tm->tm_year - 100 };        // tm_year counts from 1900
+      ntp_epoch = 0;
+      if (bq32000_set_time(&nt) == HAL_OK)
+        log_message("[RTC] set from NTP\r\n");
+      else
+        log_message("[RTC] NTP write failed\r\n");
+    }
+
+    RtcTime_t t;
+    if (bq32000_read_time(&t) == HAL_OK)
+    {
+      osMutexWait(rtcMutexHandle, osWaitForever);
+      g_rtc = t;                                   // publish for lire_timestamp()
+      osMutexRelease(rtcMutexHandle);
+      g_rtc_ok = 1;
+    }
+    else
+    {
+      g_rtc_ok = 0;
+      log_message("[RTC] read error\r\n");
+    }
+
+    osDelay(500);                                  // 2 reads/s: timestamp at most 0.5 s late
+  }
+  /* USER CODE END StartRtcTask */
 }
 
 /**
