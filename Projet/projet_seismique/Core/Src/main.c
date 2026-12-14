@@ -1762,13 +1762,41 @@ void StartServerTask(void const * argument)
         data[len] = '\0';
         netbuf_delete(buf);
 
-        char id[24] = "?";
+        char type[16] = "", id[24] = "?";
+        json_texte(data, "type", type, sizeof(type));
         json_texte(data, "id", id, sizeof(id));
 
+        if (strcmp(type, "data") == 0) {             // data pushed by another node: store it
+          char status[16] = "normal", ts[24] = "";
+          json_texte(data, "status", status, sizeof(status));
+          json_texte(data, "timestamp", ts, sizeof(ts));
+          const char *acc = strstr(data, "\"acceleration\"");          // spec format: nested in "acceleration"
+          int32_t norme = json_entier(acc != NULL ? acc : data, "Norme RMS"); // otherwise flat format
+
+          ip_addr_t src;
+          u16_t port;
+          netconn_peer(newconn, &src, &port);        // sender IP = key of the node table
+          osMutexWait(noeudsMutexHandle, osWaitForever);
+          Noeud_t *nd = trouver_noeud(&src);
+          if (nd != NULL) {
+            strcpy(nd->id, id);
+            nd->vu_ms = maintenant_ms();
+            nd->a_des_donnees = true;
+            nd->norme_rms = norme;
+            nd->alerte = (strcmp(status, "alerte") == 0);
+            strcpy(nd->timestamp, ts);
+            nd->data_ms = maintenant_ms();           // fresh data for the collective validation
+          }
+          fram_noeud_maj(id, norme);                 // largest norm of this node in FRAM
+          osMutexRelease(noeudsMutexHandle);
+          log_message("[SERVER] Donnees de %s : Norme RMS=%ld %s\r\n", id, (long)norme, status);
+        }
+
+        // Always answer with our own data: nodes that wait for a reply use it, the others ignore it
         char reponse[256];
         int n = construire_message_data(reponse, sizeof(reponse));
         netconn_write(newconn, reponse, n, NETCONN_COPY);
-        log_message("[SERVER] Requete de %s -> donnees envoyees\r\n", id);
+        log_message("[SERVER] Reponse envoyee a %s\r\n", id);
       }
       else {
         log_message("[SERVER] No reception.\r\n");
@@ -1818,8 +1846,9 @@ void StartClientTask(void const * argument)
       continue;
     }
 
-    char requete[80];
-    int lr = snprintf(requete, sizeof(requete), "{\"type\":\"request\",\"id\":\"%s\"}", NODE_ID);
+    // Our data message (max norm of the last 60 s), pushed to every node as in the spec
+    char requete[256];
+    int lr = construire_message_data(requete, sizeof(requete));
 
     for (int i = 0; i < nb; i++)
     {
@@ -1828,7 +1857,7 @@ void StartClientTask(void const * argument)
         log_message("[CLIENT] No connection available.\r\n");
         continue;
       }
-      netconn_set_recvtimeout(conn, 2000);
+      netconn_set_recvtimeout(conn, 1000);           // a reply is optional: do not wait too long
 
       if (netconn_connect(conn, &dest[i], PORT) == ERR_OK) {
         netconn_write(conn, requete, lr, NETCONN_COPY);
@@ -1844,10 +1873,8 @@ void StartClientTask(void const * argument)
           int32_t norme = 0;
           json_texte(rep, "status", status, sizeof(status));
           json_texte(rep, "timestamp", ts, sizeof(ts));
-          const char *acc = strstr(rep, "\"acceleration\"");
-          if (acc != NULL) {
-            norme = json_entier(acc, "Norme RMS");
-          }
+          const char *acc = strstr(rep, "\"acceleration\"");           // spec format: nested in "acceleration"
+          norme = json_entier(acc != NULL ? acc : rep, "Norme RMS");     // otherwise flat format
 
           osMutexWait(noeudsMutexHandle, osWaitForever);
           Noeud_t *nd = trouver_noeud(&dest[i]);
@@ -1863,8 +1890,8 @@ void StartClientTask(void const * argument)
 
           log_message("[CLIENT] %s : Norme RMS=%ld %s\r\n", ids[i], (long)norme, status);
         }
-        else {
-          log_message("[CLIENT] %s ne repond pas\r\n", ids[i]);
+        else {                                       // push-only nodes close without answering
+          log_message("[CLIENT] %s : donnees envoyees (pas de reponse)\r\n", ids[i]);
         }
       }
       else {
