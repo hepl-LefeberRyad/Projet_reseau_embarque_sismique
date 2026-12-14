@@ -73,7 +73,7 @@ typedef struct
 #define MA_WINDOW     100                        // moving average length: 100 samples = 1 s at 100 Hz
 #define RMS_WINDOW    100                        // RMS computed on 100 samples = 1 s
 #define COUNTS_PER_G  409                        // ADXL335 ~330 mV/g, 12-bit ADC 3.3 V -> 0.806 mV/count
-#define QUAKE_THRESHOLD_MG 50                    // RMS above this (in mg) = shake detected (~3x rest noise after filtering)
+#define QUAKE_THRESHOLD_MG 70                    // RMS above this (in mg) = shake detected (~3x rest noise after filtering)
 
 
 /* USER CODE END PD */
@@ -1324,19 +1324,13 @@ void StartServerTask(void const * argument)
         data[len] = '\0';
         netbuf_delete(buf);
 
-        char type[16] = "", id[24] = "?";
-        json_texte(data, "type", type, sizeof(type));
+        char id[24] = "?";
         json_texte(data, "id", id, sizeof(id));
 
-        if (strcmp(type, "request") == 0) {
-          char reponse[256];
-          int n = construire_message_data(reponse, sizeof(reponse));
-          netconn_write(newconn, reponse, n, NETCONN_COPY);
-          log_message("[SERVER] Requete de %s -> donnees envoyees\r\n", id);
-        }
-        else {
-          log_message("[SERVER] Message inconnu : %s\r\n", data);
-        }
+        char reponse[256];
+        int n = construire_message_data(reponse, sizeof(reponse));
+        netconn_write(newconn, reponse, n, NETCONN_COPY);
+        log_message("[SERVER] Requete de %s -> donnees envoyees\r\n", id);
       }
       else {
         log_message("[SERVER] No reception.\r\n");
